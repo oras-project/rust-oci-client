@@ -10,7 +10,7 @@ use futures_util::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use futures_util::{future, Stream};
 use http::header::{
     HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE,
-    CONTENT_TYPE, LOCATION, RANGE, USER_AGENT, WWW_AUTHENTICATE,
+    CONTENT_TYPE, LINK, LOCATION, RANGE, USER_AGENT, WWW_AUTHENTICATE,
 };
 use http::{Method, StatusCode};
 use http_auth::{parser::ChallengeParser, ChallengeRef};
@@ -322,10 +322,50 @@ impl Client {
         token_authorization(&token).map(Some)
     }
 
+    /// Sends `request` for one page of a listing.
+    ///
+    /// Returns the page, and the URL of the next page if the registry gave
+    /// one in the `Link` header.
+    async fn get_listing_page<T: serde::de::DeserializeOwned>(
+        &self,
+        image: &Reference,
+        scopes: &[String],
+        request: RequestBuilderWrapper<'_>,
+        url: &str,
+    ) -> Result<(T, Option<String>)> {
+        let res = request
+            .apply_auth_for_scopes(image, scopes.to_vec())
+            .await?
+            .send()
+            .await?;
+        let status = res.status();
+        let effective_url = response_url(&res, url);
+        let link = res.headers().get(LINK).cloned();
+        let body = transport::collect(res.into_body()).await?;
+
+        validate_registry_response(status, &body, &effective_url)?;
+
+        let page = serde_json::from_str(std::str::from_utf8(&body)?)?;
+        let next = next_page_url(link.as_ref(), &effective_url)?;
+        Ok((page, next))
+    }
+
     /// Fetches the available Tags for the given Reference
     ///
     /// The client will check if it's already been authenticated and if
     /// not will attempt to do.
+    ///
+    /// A registry can answer with one page of the tags and a `Link` header
+    /// for the next page:
+    ///
+    /// - If `n` is `None`, the client follows the `Link` headers and returns
+    ///   the tags of every page.
+    /// - If `n` is `Some`, it is the page size, and the client returns one
+    ///   page. To get the next page, call again with `last` set to the last
+    ///   tag of this page.
+    ///
+    /// The response starts after the tag `last`, if it is given. A `Link`
+    /// header that points to another origin is an error.
     pub async fn list_tags(
         &self,
         image: &Reference,
@@ -346,14 +386,22 @@ impl Client {
         if let Some(last) = last {
             request = request.query("last", last);
         }
-        let res = request.apply_auth(image, op).await?.send().await?;
-        let status = res.status();
-        let effective_url = response_url(&res, &url);
-        let body = transport::collect(res.into_body()).await?;
+        let scopes = scopes_for(image, op);
+        let (mut response, mut next): (TagResponse, _) =
+            self.get_listing_page(image, &scopes, request, &url).await?;
 
-        validate_registry_response(status, &body, &effective_url)?;
+        // A caller that gives a page size asks for one page.
+        if n.is_none() {
+            while let Some(url) = next {
+                let request = self.request(Method::GET, &url)?;
+                let (page, link): (TagResponse, _) =
+                    self.get_listing_page(image, &scopes, request, &url).await?;
+                response.tags.extend(page.tags);
+                next = link;
+            }
+        }
 
-        Ok(serde_json::from_str(std::str::from_utf8(&body)?)?)
+        Ok(response)
     }
 
     /// Pull an image and return the bytes
@@ -1873,6 +1921,10 @@ impl Client {
     /// `OciImageIndex` is returned, as per the spec recommendation. Any other error
     /// for the fallback tag, such as a `403` or a `429`, is returned.
     ///
+    /// If the native API answers with a `Link` header for a next page, the client
+    /// follows it, and the returned index has the referrers of every page. A `Link`
+    /// header that points to another origin is an error.
+    ///
     /// [oci-referrers]: https://github.com/opencontainers/distribution-spec/blob/main/spec.md#listing-referrers
     /// [oci-tag-schema]: https://github.com/opencontainers/distribution-spec/blob/main/spec.md#referrers-tag-schema
     pub async fn pull_referrers(
@@ -1880,59 +1932,78 @@ impl Client {
         image: &Reference,
         artifact_type: Option<&str>,
     ) -> Result<OciImageIndex> {
-        let url = self.config.to_v2_referrers_url(image, artifact_type)?;
+        let mut url = self.config.to_v2_referrers_url(image, artifact_type)?;
         debug!("Pulling referrers from {}", url);
 
-        let res = self
-            .request(Method::GET, &url)?
-            .apply_accept(MIME_TYPES_DISTRIBUTION_MANIFEST)
-            .apply_auth(image, RegistryOperation::Pull)
-            .await?
-            .send()
-            .await?;
-        let status = res.status();
-        let effective_url = response_url(&res, &url);
-        let filters_header = res
-            .headers()
-            .get(OCI_FILTERS_APPLIED_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let body = transport::collect(res.into_body()).await?;
+        // The index of the first page, with the referrers of the later pages added to it.
+        let mut index: Option<OciImageIndex> = None;
+        loop {
+            let res = self
+                .request(Method::GET, &url)?
+                .apply_accept(MIME_TYPES_DISTRIBUTION_MANIFEST)
+                .apply_auth(image, RegistryOperation::Pull)
+                .await?
+                .send()
+                .await?;
+            let status = res.status();
+            let effective_url = response_url(&res, &url);
+            let link = res.headers().get(LINK).cloned();
+            let filters_header = res
+                .headers()
+                .get(OCI_FILTERS_APPLIED_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let body = transport::collect(res.into_body()).await?;
 
-        // Per the OCI Distribution Spec, a 404 on the native referrers endpoint means the
-        // registry does not support it; fall back to the referrers tag schema.
-        if status == StatusCode::NOT_FOUND {
-            debug!(
-                url = %url,
-                "Native referrers API returned 404; falling back to OCI referrers tag schema"
-            );
-            return self
-                .pull_referrers_via_tag_schema(image, artifact_type)
-                .await;
-        }
+            // Per the OCI Distribution Spec, a 404 on the native referrers endpoint means the
+            // registry does not support it; fall back to the referrers tag schema.
+            if index.is_none() && status == StatusCode::NOT_FOUND {
+                debug!(
+                    url = %url,
+                    "Native referrers API returned 404; falling back to OCI referrers tag schema"
+                );
+                return self
+                    .pull_referrers_via_tag_schema(image, artifact_type)
+                    .await;
+            }
 
-        validate_registry_response(status, &body, &effective_url)?;
-        let mut index: OciImageIndex = serde_json::from_slice(&body)
-            .map_err(|e| OciDistributionError::ManifestParsingError(e.to_string()))?;
+            validate_registry_response(status, &body, &effective_url)?;
+            let mut page: OciImageIndex = serde_json::from_slice(&body)
+                .map_err(|e| OciDistributionError::ManifestParsingError(e.to_string()))?;
+            let next = next_page_url(link.as_ref(), &effective_url)?;
 
-        // The registry may ignore the filter. It reports a filter that it applied in a
-        // header (spec v1.1.1), or in an annotation of the index (spec v1.1.0-rc1).
-        if let Some(at) = artifact_type {
-            let filters_annotation = index
-                .annotations
-                .as_ref()
-                .and_then(|annotations| annotations.get(REFERRERS_FILTERS_APPLIED_ANNOTATION))
-                .map(String::as_str);
-            if !is_referrers_filter_applied(filters_header.as_deref(), ARTIFACT_TYPE_FILTER)
-                && !is_referrers_filter_applied(filters_annotation, ARTIFACT_TYPE_FILTER)
-            {
-                index
-                    .manifests
-                    .retain(|entry| entry.artifact_type.as_deref() == Some(at));
+            // The registry may ignore the filter. It reports a filter that it applied in a
+            // header (spec v1.1.1), or in an annotation of the index (spec v1.1.0-rc1).
+            // Each page says for itself whether it is filtered.
+            if let Some(at) = artifact_type {
+                let filters_annotation = page
+                    .annotations
+                    .as_ref()
+                    .and_then(|annotations| annotations.get(REFERRERS_FILTERS_APPLIED_ANNOTATION))
+                    .map(String::as_str);
+                if !is_referrers_filter_applied(filters_header.as_deref(), ARTIFACT_TYPE_FILTER)
+                    && !is_referrers_filter_applied(filters_annotation, ARTIFACT_TYPE_FILTER)
+                {
+                    page.manifests
+                        .retain(|entry| entry.artifact_type.as_deref() == Some(at));
+                }
+            }
+
+            let merged = match index.take() {
+                Some(mut index) => {
+                    index.manifests.extend(page.manifests);
+                    index
+                }
+                None => page,
+            };
+            match next {
+                Some(next) => {
+                    url = next;
+                    index = Some(merged);
+                }
+                None => return Ok(merged),
             }
         }
-
-        Ok(index)
     }
 
     /// Pulls the referrers index using the OCI referrers tag schema fallback.
@@ -2012,8 +2083,18 @@ impl Client {
     /// Lists available repositories in the registry.
     ///
     /// Implements the OCI Distribution Spec catalog endpoint (`/v2/_catalog`).
-    /// Supports pagination via `n` (page size) and `last` (last repo from
-    /// previous page).
+    ///
+    /// A registry can answer with one page of the repositories and a `Link`
+    /// header for the next page:
+    ///
+    /// - If `n` is `None`, the client follows the `Link` headers and returns
+    ///   the repositories of every page.
+    /// - If `n` is `Some`, it is the page size, and the client returns one
+    ///   page. To get the next page, call again with `last` set to the last
+    ///   repository of this page.
+    ///
+    /// The response starts after the repository `last`, if it is given. A
+    /// `Link` header that points to another origin is an error.
     pub async fn catalog(
         &self,
         image: &Reference,
@@ -2033,18 +2114,22 @@ impl Client {
         if let Some(last) = last {
             request = request.query("last", last);
         }
-        let res = request
-            .apply_auth_for_scopes(image, vec![CATALOG_SCOPE.to_string()])
-            .await?
-            .send()
-            .await?;
-        let status = res.status();
-        let effective_url = response_url(&res, &url);
-        let body = transport::collect(res.into_body()).await?;
+        let scopes = [CATALOG_SCOPE.to_string()];
+        let (mut response, mut next): (CatalogResponse, _) =
+            self.get_listing_page(image, &scopes, request, &url).await?;
 
-        validate_registry_response(status, &body, &effective_url)?;
+        // A caller that gives a page size asks for one page.
+        if n.is_none() {
+            while let Some(url) = next {
+                let request = self.request(Method::GET, &url)?;
+                let (page, link): (CatalogResponse, _) =
+                    self.get_listing_page(image, &scopes, request, &url).await?;
+                response.repositories.extend(page.repositories);
+                next = link;
+            }
+        }
 
-        Ok(serde_json::from_str(std::str::from_utf8(&body)?)?)
+        Ok(response)
     }
 
     /// Returns the `Location` header of a response that has the expected status.
@@ -2151,6 +2236,41 @@ pub(crate) fn validate_registry_response(status: StatusCode, body: &[u8], url: &
 async fn response_text(response: transport::Response) -> Result<String> {
     let body = transport::collect(response.into_body()).await?;
     Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+/// Returns the URL of the next page of a listing.
+///
+/// `link` is the `Link` header of the response for the current page, and
+/// `page_url` is the URL of that page. A response without the header is the
+/// last page, and the function returns `None`.
+///
+/// The URL is the first `<...>` target of the header, resolved against
+/// `page_url`, because registries send relative links. A link to another
+/// origin is an error: the registry controls the header, and it must not be
+/// able to send the client to another host.
+fn next_page_url(link: Option<&HeaderValue>, page_url: &str) -> Result<Option<String>> {
+    let Some(link) = link.filter(|link| !link.is_empty()) else {
+        return Ok(None);
+    };
+    let invalid = |reason: String| {
+        OciDistributionError::SpecViolationError(format!("invalid next link {link:?}: {reason}"))
+    };
+
+    let target = link
+        .to_str()
+        .ok()
+        .and_then(|link| link.strip_prefix('<'))
+        .and_then(|rest| rest.split_once('>'))
+        .map(|(target, _)| target)
+        .ok_or_else(|| invalid("expected a `<...>` target".to_string()))?;
+
+    let page_url =
+        Url::parse(page_url).map_err(|e| OciDistributionError::UrlParseError(e.to_string()))?;
+    let next = page_url.join(target).map_err(|e| invalid(e.to_string()))?;
+    if next.origin() != page_url.origin() {
+        return Err(invalid(format!("not the same origin as {page_url}")));
+    }
+    Ok(Some(next.into()))
 }
 
 /// Returns the URL that produced `response`.
