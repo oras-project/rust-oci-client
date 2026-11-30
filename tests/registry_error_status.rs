@@ -84,7 +84,6 @@ async fn an_error_document_keeps_its_error_codes(
 #[case(StatusCode::NOT_FOUND, "MANIFEST_UNKNOWN")]
 #[case(StatusCode::TOO_MANY_REQUESTS, "TOOMANYREQUESTS")]
 #[tokio::test]
-#[ignore = "fails until the fix in the next commit"]
 async fn an_error_document_keeps_the_status_code(#[case] status: StatusCode, #[case] code: &str) {
     let body: &'static str =
         format!(r#"{{"errors":[{{"code":"{code}","message":"refused"}}]}}"#).leak();
@@ -92,6 +91,10 @@ async fn an_error_document_keeps_the_status_code(#[case] status: StatusCode, #[c
 
     let err = pull_manifest_error(&address).await;
 
+    assert!(
+        matches!(&err, OciDistributionError::RegistryError { code, .. } if *code == status.as_u16()),
+        "expected a RegistryError with the status code {status}, got {err:?}"
+    );
     let expected = format!("code: {}", status.as_u16());
     assert!(
         err.to_string().contains(&expected),
