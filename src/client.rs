@@ -1979,6 +1979,7 @@ pub(crate) fn registry_error(status: StatusCode, body: &[u8], url: &str) -> OciD
             match serde_json::from_slice::<OciEnvelope>(body) {
                 // According to the OCI spec, we should see an error in the message body.
                 Ok(envelope) => OciDistributionError::RegistryError {
+                    code: s.as_u16(),
                     envelope,
                     url: url.to_string(),
                 },
@@ -2748,7 +2749,8 @@ mod test {
         )
         .expect_err("4xx should be an error");
         match err {
-            OciDistributionError::RegistryError { envelope, .. } => {
+            OciDistributionError::RegistryError { code, envelope, .. } => {
+                assert_eq!(409, code);
                 assert_eq!(
                     OciErrorCode::Other("ARTIFACT_LOCKED".to_string()),
                     envelope.errors[0].code

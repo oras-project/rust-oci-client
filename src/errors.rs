@@ -53,8 +53,10 @@ pub enum OciDistributionError {
     #[error("No layers to pull")]
     PullNoLayersError,
     /// OCI registry error
-    #[error("Registry error: url {url}, envelope: {envelope}")]
+    #[error("Registry error: url {url}, code: {code}, envelope: {envelope}")]
     RegistryError {
+        /// HTTP status code
+        code: u16,
         /// List of errors returned the by the OCI registry
         envelope: OciEnvelope,
         /// Request URL
