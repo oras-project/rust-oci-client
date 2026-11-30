@@ -1759,8 +1759,9 @@ impl Client {
     /// since the tag schema stores a single unfiltered index with no query-parameter
     /// support.
     ///
-    /// If both the native API and the tag schema fail, an empty `OciImageIndex` is
-    /// returned, as per the spec recommendation.
+    /// If the native API answers `404` and the fallback tag does not exist, an empty
+    /// `OciImageIndex` is returned, as per the spec recommendation. Any other error
+    /// for the fallback tag, such as a `403` or a `429`, is returned.
     ///
     /// [oci-referrers]: https://github.com/opencontainers/distribution-spec/blob/main/spec.md#listing-referrers
     /// [oci-tag-schema]: https://github.com/opencontainers/distribution-spec/blob/main/spec.md#referrers-tag-schema
@@ -1810,8 +1811,8 @@ impl Client {
     /// If `artifact_type` is provided, the returned index is filtered client-side
     /// to include only entries whose `artifact_type` matches.
     ///
-    /// If the tag does not exist or does not contain a valid image index, an empty
-    /// `OciImageIndex` is returned as per the OCI spec recommendation.
+    /// If the tag does not exist, an empty `OciImageIndex` is returned as per the OCI
+    /// spec recommendation. Any other error is returned.
     async fn pull_referrers_via_tag_schema(
         &self,
         image: &Reference,
@@ -1838,8 +1839,10 @@ impl Client {
         let manifest = match self._pull_manifest(&fallback_ref).await {
             Ok((manifest, _digest)) => manifest,
             Err(e) => match &e {
+                // Only "not found" means that there are no referrers. Any other
+                // error, such as a 403 or a 429, is returned to the caller.
                 OciDistributionError::ImageManifestNotFoundError(_)
-                | OciDistributionError::RegistryError { .. }
+                | OciDistributionError::RegistryError { code: 404, .. }
                 | OciDistributionError::ServerError { code: 404, .. } => {
                     debug!(
                         error = ?e,
@@ -1979,6 +1982,7 @@ pub(crate) fn registry_error(status: StatusCode, body: &[u8], url: &str) -> OciD
             match serde_json::from_slice::<OciEnvelope>(body) {
                 // According to the OCI spec, we should see an error in the message body.
                 Ok(envelope) => OciDistributionError::RegistryError {
+                    code: s.as_u16(),
                     envelope,
                     url: url.to_string(),
                 },
@@ -2748,7 +2752,8 @@ mod test {
         )
         .expect_err("4xx should be an error");
         match err {
-            OciDistributionError::RegistryError { envelope, .. } => {
+            OciDistributionError::RegistryError { code, envelope, .. } => {
+                assert_eq!(409, code);
                 assert_eq!(
                     OciErrorCode::Other("ARTIFACT_LOCKED".to_string()),
                     envelope.errors[0].code
