@@ -101,7 +101,6 @@ fn unexpected(request: &str) -> Response {
 /// Without a page size, the tag list is every page. The registry sends
 /// relative links, as Zot and the distribution registry do.
 #[tokio::test]
-#[ignore = "fails until the fix in the next commit"]
 async fn list_tags_follows_relative_links() {
     let registry = spawn(|request, _| match request {
         "/v2/app/tags/list" => tags(r#""a","b""#, Some("/v2/app/tags/list?n=2&last=b")),
@@ -131,7 +130,6 @@ async fn list_tags_follows_relative_links() {
 /// `last` goes on the first request. The requests after it use the link as
 /// the registry sent it.
 #[tokio::test]
-#[ignore = "fails until the fix in the next commit"]
 async fn list_tags_sends_last_on_the_first_request_only() {
     let registry = spawn(|request, _| match request {
         "/v2/app/tags/list?last=a" => tags(r#""b""#, Some("/v2/app/tags/list?page=2")),
@@ -200,7 +198,6 @@ async fn list_tags_without_a_link_sends_one_request() {
 
 /// A link to another origin is an error, and the client does not follow it.
 #[tokio::test]
-#[ignore = "fails until the fix in the next commit"]
 async fn list_tags_refuses_a_link_to_another_origin() {
     let registry = spawn(|request, _| match request {
         "/v2/app/tags/list" => tags(
@@ -226,7 +223,6 @@ async fn list_tags_refuses_a_link_to_another_origin() {
 
 /// A `Link` header that has no `<...>` target is an error.
 #[tokio::test]
-#[ignore = "fails until the fix in the next commit"]
 async fn list_tags_refuses_a_link_without_a_target() {
     let registry = spawn(|request, _| match request {
         "/v2/app/tags/list" => page(
@@ -251,7 +247,6 @@ async fn list_tags_refuses_a_link_without_a_target() {
 /// Without a page size, the catalog is every page. The registry sends an
 /// absolute link to itself.
 #[tokio::test]
-#[ignore = "fails until the fix in the next commit"]
 async fn catalog_follows_absolute_links_to_the_registry() {
     let registry = spawn(|request, address| match request {
         "/v2/_catalog" => page(
@@ -328,7 +323,6 @@ fn referrers(digests: &[&str], link: Option<&str>) -> Response {
 
 /// The referrers of every page are returned in one index.
 #[tokio::test]
-#[ignore = "fails until the fix in the next commit"]
 async fn pull_referrers_follows_links() {
     let registry = spawn(|request, _| {
         let first = format!("/v2/app/referrers/{SUBJECT_DIGEST}");
