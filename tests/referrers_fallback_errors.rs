@@ -64,7 +64,6 @@ fn error_document(code: &str) -> String {
 #[case(StatusCode::FORBIDDEN, "DENIED")]
 #[case(StatusCode::TOO_MANY_REQUESTS, "TOOMANYREQUESTS")]
 #[tokio::test]
-#[ignore = "fails until the fix in the next commit"]
 async fn an_error_document_for_the_fallback_tag_is_an_error(
     #[case] status: StatusCode,
     #[case] code: &str,
