@@ -18,7 +18,7 @@ jobs:
       # Tool version comes from the manifests bundled in the pinned
       # install-action commit, so dependabot bumps of install-action also
       # advance it.
-      - uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-deny
       - run: cargo deny --all-features check advisories
