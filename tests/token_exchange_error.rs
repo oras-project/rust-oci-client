@@ -29,7 +29,7 @@ type Seen = Arc<Mutex<Vec<(String, Option<String>)>>>;
 /// Which token requests the token service refuses.
 #[derive(Clone, Copy)]
 enum Refuse {
-    Every,
+    Every(StatusCode),
     PushScope,
 }
 
@@ -93,7 +93,8 @@ async fn spawn_with_token_service(
     let token = move |RawQuery(query): RawQuery| async move {
         let push = query.unwrap_or_default().contains("push");
         match (refuse, push) {
-            (Refuse::Every, _) | (Refuse::PushScope, true) => {
+            (Refuse::Every(status), _) => (status, TOKEN_SERVICE_REASON.to_string()),
+            (Refuse::PushScope, true) => {
                 (StatusCode::UNAUTHORIZED, TOKEN_SERVICE_REASON.to_string())
             }
             (Refuse::PushScope, false) => {
@@ -130,17 +131,22 @@ fn client() -> Client {
     })
 }
 
-fn assert_token_service_refusal(err: &OciDistributionError) {
+fn assert_token_service_refusal(err: &OciDistributionError, expected_status: StatusCode) {
     assert!(
-        matches!(err, OciDistributionError::AuthenticationFailure(reason) if reason == TOKEN_SERVICE_REASON),
-        "expected the refusal of the token service, got {err:?}"
+        matches!(err, OciDistributionError::AuthenticationFailure { status, reason }
+            if *status == expected_status.as_u16() && reason == TOKEN_SERVICE_REASON),
+        "expected HTTP {expected_status} from the token service, got {err:?}"
     );
 }
 
+#[rstest::rstest]
+#[case::unauthorized(StatusCode::UNAUTHORIZED)]
+#[case::service_unavailable(StatusCode::SERVICE_UNAVAILABLE)]
 #[tokio::test]
-async fn a_refused_token_request_is_reported() {
+async fn a_refused_token_request_is_reported(#[case] status: StatusCode) {
     let seen = Seen::default();
-    let registry = spawn(Refuse::Every, seen.clone()).await;
+    // Use the same response body for both statuses: callers should not have to parse it.
+    let registry = spawn(Refuse::Every(status), seen.clone()).await;
     let image = Reference::try_from(format!("{registry}/repo:latest")).unwrap();
     let auth = RegistryAuth::Basic("user".to_string(), "wrong".to_string());
 
@@ -149,7 +155,7 @@ async fn a_refused_token_request_is_reported() {
         .await
         .unwrap_err();
 
-    assert_token_service_refusal(&err);
+    assert_token_service_refusal(&err, status);
     assert_eq!(
         *seen.lock().unwrap(),
         vec![],
@@ -160,7 +166,7 @@ async fn a_refused_token_request_is_reported() {
 #[tokio::test]
 async fn a_refused_anonymous_token_request_is_reported() {
     let seen = Seen::default();
-    let registry = spawn(Refuse::Every, seen.clone()).await;
+    let registry = spawn(Refuse::Every(StatusCode::UNAUTHORIZED), seen.clone()).await;
     let image = Reference::try_from(format!("{registry}/repo:latest")).unwrap();
 
     let err = client()
@@ -168,7 +174,7 @@ async fn a_refused_anonymous_token_request_is_reported() {
         .await
         .unwrap_err();
 
-    assert_token_service_refusal(&err);
+    assert_token_service_refusal(&err, StatusCode::UNAUTHORIZED);
     assert_eq!(*seen.lock().unwrap(), vec![]);
 }
 
@@ -188,7 +194,7 @@ async fn a_token_request_refused_for_another_scope_is_reported() {
         .await
         .unwrap_err();
 
-    assert_token_service_refusal(&err);
+    assert_token_service_refusal(&err, StatusCode::UNAUTHORIZED);
     assert_eq!(
         *seen.lock().unwrap(),
         vec![(
@@ -206,8 +212,12 @@ async fn an_unreachable_token_service_is_reported() {
     let socket = TcpSocket::new_v4().unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let token_service = socket.local_addr().unwrap().to_string();
-    let registry =
-        spawn_with_token_service(Refuse::Every, Seen::default(), Some(token_service.clone())).await;
+    let registry = spawn_with_token_service(
+        Refuse::Every(StatusCode::UNAUTHORIZED),
+        Seen::default(),
+        Some(token_service.clone()),
+    )
+    .await;
     let image = Reference::try_from(format!("{registry}/repo:latest")).unwrap();
     let auth = RegistryAuth::Basic("user".to_string(), "password".to_string());
 

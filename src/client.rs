@@ -719,10 +719,13 @@ impl Client {
                 debug!("Successfully authorized for image '{:?}'", image);
                 Ok(Some(RegistryTokenType::Bearer(token)))
             }
-            _ => {
+            status => {
                 let reason = response_text(auth_res).await?;
                 debug!("Failed to authenticate for image '{:?}': {}", image, reason);
-                Err(OciDistributionError::AuthenticationFailure(reason))
+                Err(OciDistributionError::AuthenticationFailure {
+                    status: status.as_u16(),
+                    reason,
+                })
             }
         }
     }
