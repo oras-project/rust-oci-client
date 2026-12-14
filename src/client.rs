@@ -2762,6 +2762,21 @@ mod test {
     use crate::errors::OciErrorCode;
     use crate::manifest::{self, OciDescriptor, IMAGE_DOCKER_LAYER_GZIP_MEDIA_TYPE};
 
+    #[rstest]
+    #[case::missing(None, false)]
+    #[case::empty(Some(""), false)]
+    #[case::single_match(Some("artifactType"), true)]
+    #[case::match_in_list(Some("digest,artifactType,mediaType"), true)]
+    #[case::unrelated_filter(Some("digest"), false)]
+    #[case::partial_match(Some("artifactTypeSuffix"), false)]
+    #[case::wrong_case(Some("artifacttype"), false)]
+    fn test_is_referrers_filter_applied(#[case] applied: Option<&str>, #[case] expected: bool) {
+        assert_eq!(
+            is_referrers_filter_applied(applied, ARTIFACT_TYPE_FILTER),
+            expected
+        );
+    }
+
     #[test]
     fn test_validate_registry_response_server_error_non_utf8_body() {
         let err = validate_registry_response(

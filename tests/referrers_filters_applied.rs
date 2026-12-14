@@ -21,6 +21,7 @@ use oci_client::{
     client::{ClientConfig, ClientProtocol},
     Client, Reference,
 };
+use rstest::rstest;
 use tokio::net::TcpListener;
 
 const DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -106,39 +107,18 @@ async fn sbom_referrers(report: Report) -> Vec<Option<String>> {
         .collect()
 }
 
-fn only_sbom() -> Vec<Option<String>> {
-    vec![Some(SBOM.to_string())]
-}
-
-fn as_the_registry_sent_it() -> Vec<Option<String>> {
-    vec![Some(SBOM.to_string()), Some(SIGNATURE.to_string())]
-}
-
+// The mock always returns both descriptors, so the header and annotation cases
+// show that the client trusts the registry's report and skips local filtering.
+#[rstest]
+#[case::no_report(Report::Nothing, &[Some(SBOM)])]
+#[case::header(Report::Header("artifactType"), &[Some(SBOM), Some(SIGNATURE)])]
+#[case::legacy_annotation(Report::Annotation("artifactType"), &[Some(SBOM), Some(SIGNATURE)])]
 #[tokio::test]
-async fn filters_when_the_registry_reports_no_filter() {
-    assert_eq!(sbom_referrers(Report::Nothing).await, only_sbom());
-}
-
-#[tokio::test]
-async fn filters_when_the_registry_reports_another_filter() {
-    assert_eq!(sbom_referrers(Report::Header("digest")).await, only_sbom());
-}
-
-// The registry did not filter in the two tests below, so they show that the client reads
-// the report of the registry, and does not filter a second time.
-
-#[tokio::test]
-async fn trusts_the_header_of_a_registry_that_applied_the_filter() {
-    assert_eq!(
-        sbom_referrers(Report::Header("digest,artifactType")).await,
-        as_the_registry_sent_it()
-    );
-}
-
-#[tokio::test]
-async fn trusts_the_annotation_of_a_registry_that_applied_the_filter() {
-    assert_eq!(
-        sbom_referrers(Report::Annotation("artifactType")).await,
-        as_the_registry_sent_it()
-    );
+async fn filters_based_on_the_registry_report(
+    #[case] report: Report,
+    #[case] expected: &[Option<&str>],
+) {
+    let artifact_types = sbom_referrers(report).await;
+    let actual: Vec<_> = artifact_types.iter().map(Option::as_deref).collect();
+    assert_eq!(actual, expected);
 }
