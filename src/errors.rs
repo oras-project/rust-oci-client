@@ -7,9 +7,14 @@ pub use crate::digest::DigestError;
 /// Errors that can be raised while interacting with an OCI registry
 #[derive(Error, Debug)]
 pub enum OciDistributionError {
-    /// Authentication error
-    #[error("Authentication failure: {0}")]
-    AuthenticationFailure(String),
+    /// The token endpoint returned an unsuccessful response.
+    #[error("Authentication failure (HTTP {status}): {reason}")]
+    AuthenticationFailure {
+        /// HTTP status code returned by the token endpoint.
+        status: u16,
+        /// Response body returned by the token endpoint.
+        reason: String,
+    },
     #[error("Failed to convert Config into ConfigFile: {0}")]
     /// Transparent wrapper around `std::string::FromUtf8Error`
     ConfigConversionError(String),
