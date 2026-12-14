@@ -160,11 +160,15 @@ async fn spawn(authentication: Authentication) -> (Registry, Reference) {
     (registry, image)
 }
 
-fn client() -> Client {
-    Client::new(ClientConfig {
+fn client_config() -> ClientConfig {
+    ClientConfig {
         protocol: ClientProtocol::Http,
         ..Default::default()
-    })
+    }
+}
+
+fn client() -> Client {
+    Client::new(client_config())
 }
 
 fn credentials() -> RegistryAuth {
@@ -192,6 +196,34 @@ async fn the_catalog_gets_a_token_for_the_scope_of_the_challenge(
 
     assert_eq!(catalog.repositories, vec!["repo"]);
     assert_eq!(registry.token_requests(), vec![token_scopes.to_vec()]);
+}
+
+#[cfg(feature = "blocking")]
+#[tokio::test]
+async fn the_blocking_client_follows_the_catalog_challenge() {
+    let (registry, image) = spawn(Authentication::Bearer {
+        catalog_scope: "repository::pull",
+    })
+    .await;
+
+    let catalog = tokio::task::spawn_blocking(move || {
+        oci_client::blocking::Client::new(client_config())
+            .catalog(&image, &credentials(), None, None)
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(catalog.repositories, vec!["repo"]);
+    let bearer = format!("Bearer {BEARER_TOKEN}");
+    assert_eq!(
+        registry.requests(),
+        vec![request(CATALOG, None), request(CATALOG, Some(&bearer))]
+    );
+    assert_eq!(
+        registry.token_requests(),
+        vec![vec!["registry:catalog:*", "repository::pull"]]
+    );
 }
 
 #[tokio::test]
