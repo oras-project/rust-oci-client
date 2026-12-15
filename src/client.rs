@@ -38,7 +38,9 @@ use crate::manifest::{
 };
 use crate::secrets::RegistryAuth;
 use crate::sha256_digest;
-use crate::token_cache::{RegistryOperation, RegistryToken, RegistryTokenType, TokenCache};
+use crate::token_cache::{
+    merge_scopes, scopes_for, RegistryOperation, RegistryToken, RegistryTokenType, TokenCache,
+};
 use crate::transport::{self, Transport};
 use crate::Reference;
 
@@ -203,6 +205,15 @@ impl Client {
         self.push_chunk_size = size;
     }
 
+    /// Sends `request` through the transport of the client.
+    async fn send_request(&self, request: transport::Request) -> Result<transport::Response> {
+        self.transport
+            .clone()
+            .oneshot(request)
+            .await
+            .map_err(transport::into_oci_error)
+    }
+
     pub(crate) async fn store_auth(&self, registry: &str, auth: RegistryAuth) {
         self.auth_store
             .write()
@@ -228,28 +239,87 @@ impl Client {
         }
     }
 
-    /// Checks if we got a token, if we don't - create it and store it in cache.
+    /// Returns what the client already holds to authenticate a request that needs
+    /// `scopes` at `registry`: a bearer token for these scopes, or the HTTP Basic
+    /// credentials that the registry accepted before.
+    async fn cached_token(&self, registry: &str, scopes: &[String]) -> Option<RegistryTokenType> {
+        match self.tokens.get_for_scopes(registry, scopes).await {
+            Some(token) => Some(token),
+            None => self.tokens.get_for_scopes(registry, &[]).await,
+        }
+    }
+
+    /// Answers the challenge in `headers`, the headers of a `401 Unauthorized`
+    /// response to a request that carried the `sent` `Authorization` header.
     ///
-    /// Returns an error if the token cannot be obtained.
-    async fn get_auth_token(
+    /// Returns the `Authorization` header to send the request again with. Returns
+    /// `None` if the client has nothing more to offer than what it sent.
+    ///
+    /// For a bearer challenge, the token covers the scopes that the client expected
+    /// the request to need and the scopes that the registry names in the challenge.
+    /// Returns an error if the token service refuses the token.
+    async fn answer_challenge(
         &self,
-        reference: &Reference,
-        op: RegistryOperation,
-    ) -> Result<Option<RegistryTokenType>> {
-        let registry = reference.resolve_registry();
-        let Some(auth) = self.auth_store.read().await.get(registry).cloned() else {
+        auth: &RequestAuth,
+        headers: &HeaderMap,
+        sent: Option<&HeaderValue>,
+    ) -> Result<Option<HeaderValue>> {
+        // A token that the caller supplied cannot be exchanged for another one.
+        if let RegistryAuth::Bearer(_) = auth.credentials {
+            return Ok(None);
+        }
+        let Some(header) = headers.get(WWW_AUTHENTICATE) else {
             return Ok(None);
         };
-        match self.tokens.get(reference, op).await {
-            Some(token) => Ok(Some(token)),
-            None => {
-                let Some(token) = self._auth(reference, &auth, op).await? else {
+
+        let challenge = match BearerChallenge::try_from(header) {
+            Ok(challenge) => challenge,
+            Err(e) => {
+                debug!(error = ?e, "Falling back to HTTP Basic Auth");
+                let RegistryAuth::Basic(username, password) = &auth.credentials else {
                     return Ok(None);
                 };
-                self.tokens.insert(reference, op, token.clone()).await;
-                Ok(Some(token))
+                let authorization = basic_authorization(username, password)?;
+                if sent == Some(&authorization) {
+                    // The registry refused these credentials.
+                    return Ok(None);
+                }
+                let token = RegistryTokenType::Basic(username.clone(), password.clone());
+                self.tokens
+                    .insert_for_scopes(&auth.registry, &[], token)
+                    .await;
+                return Ok(Some(authorization));
             }
-        }
+        };
+
+        let realm = self.config.token_realm(&auth.registry, &challenge.realm)?;
+        let challenged = challenge
+            .scope
+            .iter()
+            .flat_map(|scope| scope.split_whitespace())
+            .map(String::from);
+        let scopes = merge_scopes(auth.scopes.iter().cloned().chain(challenged));
+
+        // If the registry requires more than the client expected, the client did not
+        // look for a token under these scopes before it sent the request.
+        let cached = if scopes == auth.scopes {
+            None
+        } else {
+            self.tokens.get_for_scopes(&auth.registry, &scopes).await
+        };
+        let token = match cached {
+            Some(token) => token,
+            None => {
+                let token = self
+                    .fetch_token(&realm, &challenge, &scopes, &auth.credentials)
+                    .await?;
+                self.tokens
+                    .insert_for_scopes(&auth.registry, &scopes, token.clone())
+                    .await;
+                token
+            }
+        };
+        token_authorization(&token).map(Some)
     }
 
     /// Fetches the available Tags for the given Reference
@@ -672,6 +742,14 @@ impl Client {
         }
 
         let res = self.request(Method::GET, &url)?.send().await?;
+        // Only answer a 401 from the registry. A redirect can end at another server.
+        if res.status() != StatusCode::UNAUTHORIZED
+            || !self
+                .config
+                .is_registry_response(&res, image.resolve_registry())?
+        {
+            return Ok(None);
+        }
         let dist_hdr = match res.headers().get(WWW_AUTHENTICATE) {
             Some(h) => h,
             None => return Ok(None),
@@ -691,24 +769,38 @@ impl Client {
             }
         };
 
-        // Allow for either push or pull authentication
-        let scope = match operation {
-            RegistryOperation::Pull => format!("repository:{}:pull", image.repository()),
-            RegistryOperation::Push => format!("repository:{}:pull,push", image.repository()),
-        };
+        let realm = self
+            .config
+            .token_realm(image.resolve_registry(), &challenge.realm)?;
+        let scopes = scopes_for(image, operation);
+        let token = self
+            .fetch_token(&realm, &challenge, &scopes, authentication)
+            .await?;
+        debug!("Successfully authorized for image '{:?}'", image);
+        Ok(Some(token))
+    }
 
-        let realm = challenge.realm.as_ref();
+    /// Requests a token for `scopes` from the URL returned by [`ClientConfig::token_realm`].
+    async fn fetch_token(
+        &self,
+        realm: &Url,
+        challenge: &BearerChallenge,
+        scopes: &[String],
+        authentication: &RegistryAuth,
+    ) -> Result<RegistryTokenType> {
         let service = challenge.service.as_ref();
+        debug!(origin = %realm.origin().ascii_serialization(), ?service, ?scopes, "Making authentication call");
 
-        // TODO: At some point in the future, we should support sending a secret to the
-        // server for auth. This particular workflow is for read-only public auth.
-        debug!(?realm, ?service, ?scope, "Making authentication call");
-
-        let mut request = self.request(Method::GET, realm)?.query("scope", &scope);
-        if let Some(service) = service {
-            request = request.query("service", service);
+        let mut request_builder = self.request(Method::GET, realm.as_str())?;
+        for scope in scopes {
+            request_builder = request_builder.query("scope", scope);
         }
-        let auth_res = request.apply_credentials(authentication)?.send().await?;
+        if let Some(service) = service {
+            request_builder = request_builder.query("service", service);
+        }
+        let mut request = request_builder.apply_credentials(authentication)?.build()?;
+        request.extensions_mut().insert(transport::NoRedirect);
+        let auth_res = self.send_request(request).await?;
 
         match auth_res.status() {
             StatusCode::OK => {
@@ -716,12 +808,11 @@ impl Client {
                 debug!("Received response from auth request");
                 let token: RegistryToken = serde_json::from_str(&text)
                     .map_err(|e| OciDistributionError::RegistryTokenDecodeError(e.to_string()))?;
-                debug!("Successfully authorized for image '{:?}'", image);
-                Ok(Some(RegistryTokenType::Bearer(token)))
+                Ok(RegistryTokenType::Bearer(token))
             }
             status => {
                 let reason = response_text(auth_res).await?;
-                debug!("Failed to authenticate for image '{:?}': {}", image, reason);
+                debug!(?scopes, "Failed to authenticate: {}", reason);
                 Err(OciDistributionError::AuthenticationFailure {
                     status: status.as_u16(),
                     reason,
@@ -1927,7 +2018,6 @@ impl Client {
         n: Option<usize>,
         last: Option<&str>,
     ) -> Result<CatalogResponse> {
-        let op = RegistryOperation::Pull;
         let url = self.config.to_catalog_url(image);
 
         self.store_auth_if_needed(image.resolve_registry(), auth)
@@ -1940,7 +2030,11 @@ impl Client {
         if let Some(last) = last {
             request = request.query("last", last);
         }
-        let res = request.apply_auth(image, op).await?.send().await?;
+        let res = request
+            .apply_auth_for_scopes(image, vec![CATALOG_SCOPE.to_string()])
+            .await?
+            .send()
+            .await?;
         let status = res.status();
         let effective_url = response_url(&res, &url);
         let body = transport::collect(res.into_body()).await?;
@@ -2088,6 +2182,10 @@ fn is_referrers_filter_applied(applied: Option<&str>, requested: &str) -> bool {
     applied.is_some_and(|applied| applied.split(',').any(|filter| filter == requested))
 }
 
+/// The scope that the client expects the catalog to need. Registries do not agree on
+/// the scope of the catalog, so the challenge of the registry can name another one.
+const CATALOG_SCOPE: &str = "registry:catalog:*";
+
 /// Returns an empty OCI Image Index, as used when no referrers exist.
 fn empty_image_index() -> OciImageIndex {
     OciImageIndex {
@@ -2163,6 +2261,18 @@ struct RequestBuilderWrapper<'a> {
     url: Url,
     builder: http::request::Builder,
     body: transport::Body,
+    /// How to answer a challenge of the registry. `None` for a request that
+    /// carries no registry credentials.
+    auth: Option<RequestAuth>,
+}
+
+/// What a request needs to answer an authentication challenge of the registry.
+struct RequestAuth {
+    registry: String,
+    /// The scopes that the client expects the request to need.
+    scopes: Vec<String>,
+    /// The credentials that the client holds for the registry.
+    credentials: RegistryAuth,
 }
 
 impl<'a> RequestBuilderWrapper<'a> {
@@ -2180,6 +2290,7 @@ impl<'a> RequestBuilderWrapper<'a> {
             url,
             builder,
             body: transport::Body::empty(),
+            auth: None,
         })
     }
 
@@ -2249,12 +2360,24 @@ impl<'a> RequestBuilderWrapper<'a> {
     ///
     /// If the client has a bearer token for `image` and `op`, this function
     /// puts the token in an `Authorization` header. If the client has HTTP
-    /// Basic Auth credentials, this function puts them in that header.
+    /// Basic Auth credentials that the registry accepted before, this function
+    /// puts them in that header. Otherwise the request goes out without
+    /// credentials, and [`Self::send`] answers the challenge of the registry.
     ///
     /// If the request goes to a host that is not the registry of the
     /// credentials, this function does not add credentials. Refer to
     /// [`Self::targets_credential_registry`].
     async fn apply_auth(self, image: &Reference, op: RegistryOperation) -> Result<Self> {
+        self.apply_auth_for_scopes(image, scopes_for(image, op))
+            .await
+    }
+
+    /// Like [`Self::apply_auth`], for a request that is expected to need `scopes`.
+    async fn apply_auth_for_scopes(
+        mut self,
+        image: &Reference,
+        scopes: Vec<String>,
+    ) -> Result<Self> {
         // NOTE: we must not authenticate requests addressed outside of the
         // registry, as those can be abused to leak credentials or tokens.
         // Please refer to CVE-2020-15157 for more information.
@@ -2266,20 +2389,26 @@ impl<'a> RequestBuilderWrapper<'a> {
             return Ok(self);
         }
 
-        let Some(token) = self.client.get_auth_token(image, op).await? else {
+        let registry = image.resolve_registry();
+        let Some(credentials) = self.client.auth_store.read().await.get(registry).cloned() else {
             return Ok(self);
         };
-        let authorization = match token {
-            RegistryTokenType::Bearer(token) => {
-                debug!("Using bearer token authentication.");
-                bearer_authorization(token.token())?
-            }
-            RegistryTokenType::Basic(username, password) => {
-                debug!("Using HTTP basic authentication.");
-                basic_authorization(&username, &password)?
-            }
+        let authorization = match &credentials {
+            RegistryAuth::Bearer(token) => Some(bearer_authorization(token)?),
+            _ => match self.client.cached_token(registry, &scopes).await {
+                Some(token) => Some(token_authorization(&token)?),
+                None => None,
+            },
         };
-        Ok(self.header(AUTHORIZATION, authorization))
+        self.auth = Some(RequestAuth {
+            registry: registry.to_string(),
+            scopes,
+            credentials,
+        });
+        Ok(match authorization {
+            Some(authorization) => self.header(AUTHORIZATION, authorization),
+            None => self,
+        })
     }
 
     /// Builds the request.
@@ -2291,15 +2420,74 @@ impl<'a> RequestBuilderWrapper<'a> {
     }
 
     /// Sends the request through the transport of the client.
-    async fn send(self) -> Result<transport::Response> {
+    ///
+    /// If the registry answers a request that [`Self::apply_auth`] prepared with
+    /// `401 Unauthorized`, this function answers the challenge of the registry and
+    /// sends the request one more time. A request with a streamed body cannot be
+    /// sent again: the function then returns the `401 Unauthorized` response.
+    async fn send(mut self) -> Result<transport::Response> {
+        let Some(auth) = self.auth.take() else {
+            return self.send_once().await;
+        };
+        let client = self.client;
+        let (parts, body) = self.build()?.into_parts();
+        let again = body.try_clone();
+
+        let response = client.send_request(request_from(&parts, body)).await?;
+        if response.status() != StatusCode::UNAUTHORIZED
+            || !client
+                .config
+                .is_registry_response(&response, &auth.registry)?
+        {
+            return Ok(response);
+        }
+        let sent = parts.headers.get(AUTHORIZATION);
+        let Some(authorization) = client
+            .answer_challenge(&auth, response.headers(), sent)
+            .await?
+        else {
+            return Ok(response);
+        };
+        let Some(body) = again else {
+            debug!("Not sending a request with a streamed body again");
+            return Ok(response);
+        };
+
+        let mut request = request_from(&parts, body);
+        request.headers_mut().insert(AUTHORIZATION, authorization);
+        client.send_request(request).await
+    }
+
+    /// Sends the request through the transport of the client, and returns the
+    /// response whatever its status is.
+    async fn send_once(self) -> Result<transport::Response> {
         let client = self.client;
         let request = self.build()?;
-        client
-            .transport
-            .clone()
-            .oneshot(request)
-            .await
-            .map_err(transport::into_oci_error)
+        client.send_request(request).await
+    }
+}
+
+/// Builds a request with `body` from the parts of another request.
+fn request_from(parts: &http::request::Parts, body: transport::Body) -> transport::Request {
+    let mut request = http::Request::new(body);
+    *request.method_mut() = parts.method.clone();
+    *request.uri_mut() = parts.uri.clone();
+    *request.version_mut() = parts.version;
+    *request.headers_mut() = parts.headers.clone();
+    request
+}
+
+/// Builds the value of an `Authorization` header for a token of the token cache.
+fn token_authorization(token: &RegistryTokenType) -> Result<HeaderValue> {
+    match token {
+        RegistryTokenType::Bearer(token) => {
+            debug!("Using bearer token authentication.");
+            bearer_authorization(token.token())
+        }
+        RegistryTokenType::Basic(username, password) => {
+            debug!("Using HTTP basic authentication.");
+            basic_authorization(username, password)
+        }
     }
 }
 
@@ -2366,6 +2554,17 @@ impl TryFrom<&Certificate> for reqwest::Certificate {
 pub struct ClientConfig {
     /// Which protocol the client should use
     pub protocol: ClientProtocol,
+
+    /// Extra HTTPS origins that can receive credentials for a registry.
+    /// An origin is the URL scheme, host, and port.
+    ///
+    /// Use [`Reference::resolve_registry`] to get the key. For each service,
+    /// enter only its origin, for example `https://auth.example.com:8443`.
+    /// Only add services that you trust with the registry credentials.
+    ///
+    /// The registry origin does not need an entry. Docker Hub can also use
+    /// `https://auth.docker.io` without an entry.
+    pub trusted_token_origins: HashMap<String, Vec<Url>>,
 
     /// Accept invalid hostname. Defaults to false
     #[cfg(feature = "native-tls")]
@@ -2449,6 +2648,7 @@ impl Default for ClientConfig {
     fn default() -> Self {
         Self {
             protocol: ClientProtocol::default(),
+            trusted_token_origins: HashMap::new(),
             #[cfg(feature = "native-tls")]
             accept_invalid_hostnames: false,
             accept_invalid_certificates: false,
@@ -2471,6 +2671,91 @@ impl Default for ClientConfig {
 
 // URL construction helpers shared by the asynchronous and blocking clients.
 impl ClientConfig {
+    /// Builds the registry URL with the protocol set in this configuration.
+    fn registry_url(&self, registry: &str) -> Result<Url> {
+        Url::parse(&format!(
+            "{}://{registry}",
+            self.protocol.scheme_for(registry)
+        ))
+        .map_err(|e| OciDistributionError::UrlParseError(e.to_string()))
+    }
+
+    /// Tests whether the final response URL has the same origin as the registry.
+    fn is_registry_response(&self, response: &transport::Response, registry: &str) -> Result<bool> {
+        let registry_origin = self.registry_url(registry)?.origin();
+        // Unlike error reporting, authentication must not assume that the
+        // requested URL is the final URL when the transport gives no evidence.
+        Ok(response
+            .extensions()
+            .get::<transport::EffectiveUrl>()
+            .and_then(|url| Url::parse(&url.0.to_string()).ok())
+            .is_some_and(|url| {
+                matches!(url.scheme(), "http" | "https") && url.origin() == registry_origin
+            }))
+    }
+
+    /// Returns the parsed token URL if this registry can use its origin.
+    fn token_realm(&self, registry: &str, realm: &str) -> Result<Url> {
+        let rejected = || OciDistributionError::UntrustedTokenRealm {
+            registry: registry.to_owned(),
+        };
+        // Require an explicit authority; the URL parser also accepts and repairs
+        // forms such as `https:example.com` and `https:///example.com`.
+        let (_, authority_and_path) = realm.split_once("://").ok_or_else(&rejected)?;
+        let authority = authority_and_path
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default();
+        if authority.is_empty()
+            || authority.contains('@')
+            || realm.contains('\\')
+            || realm.bytes().any(|byte| byte.is_ascii_control())
+        {
+            return Err(rejected());
+        }
+        let realm = Url::parse(realm).map_err(|_| rejected())?;
+        if !matches!(realm.scheme(), "http" | "https")
+            || realm.host().is_none()
+            || !realm.username().is_empty()
+            || realm.password().is_some()
+            || realm.fragment().is_some()
+        {
+            return Err(rejected());
+        }
+
+        let registry_url = self.registry_url(registry)?;
+        let origin = realm.origin();
+        if origin == registry_url.origin() {
+            return Ok(realm);
+        }
+        let docker_hub = registry_url.scheme() == "https"
+            && registry_url.port_or_known_default() == Some(443)
+            && matches!(
+                registry_url.host_str(),
+                Some("index.docker.io" | "registry-1.docker.io")
+            )
+            && realm.host_str() == Some("auth.docker.io")
+            && realm.port_or_known_default() == Some(443);
+        let explicitly_trusted = self
+            .trusted_token_origins
+            .get(registry)
+            .is_some_and(|origins| {
+                origins.iter().any(|url| {
+                    url.scheme() == "https"
+                        && url.origin() == origin
+                        && url.path() == "/"
+                        && url.query().is_none()
+                        && url.fragment().is_none()
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                })
+            });
+        if realm.scheme() == "https" && (docker_hub || explicitly_trusted) {
+            return Ok(realm);
+        }
+        Err(rejected())
+    }
+
     /// Returns whether a request to `target` is addressed to the registry the
     /// credentials of `image` belong to.
     ///
@@ -2488,12 +2773,7 @@ impl ClientConfig {
         target: &Url,
         image: &Reference,
     ) -> Result<bool> {
-        let registry = image.resolve_registry();
-        let registry_url = Url::parse(&format!(
-            "{scheme}://{registry}",
-            scheme = self.protocol.scheme_for(registry)
-        ))
-        .map_err(|e| OciDistributionError::UrlParseError(e.to_string()))?;
+        let registry_url = self.registry_url(image.resolve_registry())?;
 
         if target.host_str() != registry_url.host_str() {
             return Ok(false);
@@ -2702,6 +2982,8 @@ impl ClientProtocol {
 pub(crate) struct BearerChallenge {
     pub realm: Box<str>,
     pub service: Option<String>,
+    /// The scopes that the registry requires, separated by spaces.
+    pub scope: Option<String>,
 }
 
 impl TryFrom<&HeaderValue> for BearerChallenge {
@@ -2739,6 +3021,7 @@ impl TryFrom<&ChallengeRef<'_>> for BearerChallenge {
         }
         let mut realm = None;
         let mut service = None;
+        let mut scope = None;
         for (k, v) in &value.params {
             if k.eq_ignore_ascii_case("realm") {
                 realm = Some(v.to_unescaped());
@@ -2747,6 +3030,10 @@ impl TryFrom<&ChallengeRef<'_>> for BearerChallenge {
             if k.eq_ignore_ascii_case("service") {
                 service = Some(v.to_unescaped());
             }
+
+            if k.eq_ignore_ascii_case("scope") {
+                scope = Some(v.to_unescaped());
+            }
         }
 
         let realm = realm.ok_or("missing required parameter realm")?;
@@ -2754,6 +3041,7 @@ impl TryFrom<&ChallengeRef<'_>> for BearerChallenge {
         Ok(BearerChallenge {
             realm: realm.into_boxed_str(),
             service,
+            scope,
         })
     }
 }
@@ -3864,6 +4152,61 @@ mod test {
                 .expect("failed to compare the location with the registry"),
             expected
         );
+    }
+
+    #[test]
+    fn token_realm_trust_is_scoped_to_the_registry_and_uses_exact_origins() {
+        let config = ClientConfig {
+            protocol: ClientProtocol::HttpsExcept(vec!["local.example:5000".into()]),
+            trusted_token_origins: HashMap::from([(
+                "registry.example".into(),
+                vec!["https://accounts.example:8443".parse().unwrap()],
+            )]),
+            ..Default::default()
+        };
+        let docker_hub: Reference = "busybox:latest".parse().unwrap();
+        for (registry, realm, allowed) in [
+            (
+                docker_hub.resolve_registry(),
+                "https://auth.docker.io/token",
+                true,
+            ),
+            ("registry-1.docker.io", "https://auth.docker.io/token", true),
+            ("index.docker.io:444", "https://auth.docker.io/token", false),
+            ("registry.example", "https://auth.docker.io/token", false),
+            (
+                "registry.example",
+                "https://REGISTRY.example:443/token",
+                true,
+            ),
+            (
+                "registry.example",
+                "https://accounts.example:8443/token",
+                true,
+            ),
+            ("registry.example", "https://accounts.example/token", false),
+            (
+                "other.example",
+                "https://accounts.example:8443/token",
+                false,
+            ),
+            (
+                "local.example:5000",
+                "http://local.example:5000/token",
+                true,
+            ),
+            (
+                "local.example:5000",
+                "http://local.example:5001/token",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                config.token_realm(registry, realm).is_ok(),
+                allowed,
+                "{registry}: {realm}"
+            );
+        }
     }
 
     #[rstest]

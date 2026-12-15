@@ -37,17 +37,16 @@ the body. The headers include `User-Agent` and the registry credentials. Then
 the client gives the request to the transport. The transport controls all the
 network work: connections, TLS, proxies, timeouts and retries.
 
-The transport must also follow redirects. A redirect is a response that tells
-the client to send the request to a different URL. Registries often redirect
-blob downloads to a CDN or to an object store. As a result, a transport that
-does not follow redirects cannot pull images.
+A redirect tells the transport to send the request to a different URL.
+Registries often redirect blob downloads to another server. The transport must
+follow redirects unless the request has the `transport::NoRedirect` extension.
+The client adds this extension to token requests.
 
-A transport that follows a redirect can record the URL it ended on in a
-`transport::EffectiveUrl` extension of the response. The client reads this
-URL for its error messages. A transport built on
-`tower_http::follow_redirect::FollowRedirectLayer` must copy the final URL
-from that layer's own extension into an `EffectiveUrl`, as the
-[`custom-transport`](examples/custom-transport/main.rs) example shows.
+When a server asks for authentication, the transport must put the final URL in
+the `transport::EffectiveUrl` extension of the response. This also applies if
+there was no redirect. The client ignores authentication challenges without a
+final URL. The [`custom-transport`](examples/custom-transport/main.rs) example
+shows how to set this extension and honor `NoRedirect`.
 
 On `wasm32-unknown-unknown`, the default transport uses the Fetch API of the
 browser. The browser controls TLS, proxies, timeouts and redirects, so the
@@ -68,6 +67,16 @@ Some fields of `ClientConfig` only configure the default transport: the TLS
 fields, the proxies and the timeouts. With a custom transport, the client
 ignores them. The client uses all the other fields, for example `protocol` and
 `user_agent`.
+
+## Token services
+
+The client accepts token URLs on the registry's origin. An origin is the URL
+scheme, host, and port. Docker Hub can also use `https://auth.docker.io`.
+
+If your registry uses a different token service, add its HTTPS origin to
+`ClientConfig::trusted_token_origins`. Use the address from
+`Reference::resolve_registry()` as the key. Only add token services that you
+trust to receive that registry's credentials.
 
 ## Blocking client
 

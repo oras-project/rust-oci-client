@@ -15,21 +15,23 @@
 //! The transport controls all the network work: connections, TLS, proxies,
 //! timeouts and retries.
 //!
-//! The transport must also follow HTTP redirects. Registries
-//! often redirect blob downloads to a CDN or to an object store. As a result,
-//! a transport that does not follow redirects cannot pull images.
+//! The transport must follow HTTP redirects unless a request carries the
+//! [`NoRedirect`] extension. Registries often redirect blob downloads to a CDN
+//! or to an object store. Token requests carry `NoRedirect` and must stop at
+//! the first response.
 //!
-//! The default transport follows redirects with the default policy of reqwest.
+//! On native targets the default transport uses reqwest's redirect policy for
+//! requests that can follow redirects.
 //! A transport built on hyper can use
 //! [`tower_http::follow_redirect::FollowRedirectLayer`](https://docs.rs/tower-http/latest/tower_http/follow_redirect/struct.FollowRedirectLayer.html).
 //! If a redirect goes to a different origin (scheme, host and port), this
 //! layer removes the `Authorization` header, as reqwest does internally.
 //!
-//! If the transport follows a redirect, it can record the URL it ended on in
-//! an [`EffectiveUrl`] extension of the response. The client reads this URL
-//! for its error messages. If the response carries no such record, the
-//! client reports the requested URL instead. The default transport sets the
-//! `EffectiveUrl` extension on its own. `FollowRedirectLayer` records the
+//! The transport must record the URL that produced a registry authentication
+//! challenge in an [`EffectiveUrl`] extension, even if it did not redirect.
+//! The client does not answer challenges without this extension. For error
+//! messages only, it reports the requested URL if the extension is missing.
+//! The default transport sets `EffectiveUrl` on registry responses. `FollowRedirectLayer` records the
 //! final URL in a `tower_http::follow_redirect::RequestUri` extension
 //! instead. A transport built on `FollowRedirectLayer` must copy that URL
 //! into an `EffectiveUrl`, as the example below shows.
@@ -68,10 +70,25 @@
 //! use hyper_util::client::legacy::Client as HyperClient;
 //! use hyper_util::rt::TokioExecutor;
 //! use oci_client::client::ClientConfig;
-//! use oci_client::transport::EffectiveUrl;
+//! use oci_client::transport::{EffectiveUrl, NoRedirect};
 //! use oci_client::{transport, Client};
 //! use tower::ServiceBuilder;
 //! use tower_http::follow_redirect::{FollowRedirectLayer, RequestUri};
+//! use tower_http::follow_redirect::policy::{Action, And, Attempt, Policy, Standard};
+//!
+//! /// Stops redirects for requests marked with `NoRedirect`.
+//! #[derive(Clone, Default)]
+//! struct RespectNoRedirect(bool);
+//!
+//! impl<Body, Error> Policy<Body, Error> for RespectNoRedirect {
+//!     fn on_request(&mut self, request: &mut http::Request<Body>) {
+//!         self.0 = request.extensions().get::<NoRedirect>().is_some();
+//!     }
+//!
+//!     fn redirect(&mut self, _: &Attempt<'_>) -> Result<Action, Error> {
+//!         Ok(if self.0 { Action::Stop } else { Action::Follow })
+//!     }
+//! }
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! // The transport supplies TLS. This code gives the crypto provider to
@@ -91,16 +108,17 @@
 //!     // After it calls the inner service below, `FollowRedirectLayer`
 //!     // writes the final URL into a `RequestUri` extension. This layer
 //!     // runs after `FollowRedirectLayer`, so it copies that URL into the
-//!     // `EffectiveUrl` extension. The client reads `EffectiveUrl` for its
-//!     // error messages.
+//!     // `EffectiveUrl` extension. The client uses this URL to decide whether
+//!     // to answer an authentication challenge and to report errors.
 //!     .map_response(|mut response: http::Response<transport::Body>| {
 //!         if let Some(uri) = response.extensions().get::<RequestUri>().cloned() {
 //!             response.extensions_mut().insert(EffectiveUrl(uri.0));
 //!         }
 //!         response
 //!     })
-//!     // The transport must follow redirects.
-//!     .layer(FollowRedirectLayer::new())
+//!     .layer(FollowRedirectLayer::with_policy(
+//!         And::<RespectNoRedirect, Standard>::default(),
+//!     ))
 //!     // The client needs responses with a `transport::Body`.
 //!     .map_response(|response: http::Response<hyper::body::Incoming>| {
 //!         response.map(transport::Body::wrap)
@@ -149,10 +167,9 @@ pub type Transport = BoxCloneSyncService<Request, Response, BoxError>;
 
 /// The URL that a response came from, after the transport followed redirects.
 ///
-/// When a transport follows one or more redirects, it can put this value in
-/// the extensions of its response. The client reads it for its error
-/// messages. If a response carries no `EffectiveUrl`, the client reports the
-/// requested URL instead.
+/// Set this on registry authentication challenges even when the response did
+/// not follow a redirect. The client ignores challenges without it. For error
+/// messages only, the client can fall back to the requested URL.
 ///
 /// The default transport sets this extension on its own. A transport built
 /// on `tower_http::follow_redirect::FollowRedirectLayer` must copy the final
@@ -160,6 +177,13 @@ pub type Transport = BoxCloneSyncService<Request, Response, BoxError>;
 /// example at the top of this module shows how.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EffectiveUrl(pub http::Uri);
+
+/// A request extension that tells the transport not to follow redirects.
+///
+/// The client sets this on token requests. A custom transport must return the
+/// first response (or an error) without sending another request to its `Location`.
+#[derive(Clone, Copy, Debug)]
+pub struct NoRedirect;
 
 /// The body of transport requests and responses.
 ///
@@ -198,6 +222,17 @@ impl Body {
         B::Error: Into<BoxError>,
     {
         Self(BodyKind::Streaming(body.map_err(Into::into).boxed_unsync()))
+    }
+}
+
+impl Body {
+    /// Returns a copy of a buffered body. Returns `None` for a streamed body, which
+    /// can be read only one time.
+    pub(crate) fn try_clone(&self) -> Option<Self> {
+        match &self.0 {
+            BodyKind::Buffered(data) => Some(Self::from_bytes(data.clone())),
+            BodyKind::Streaming(_) => None,
+        }
     }
 }
 
@@ -342,7 +377,7 @@ pub(crate) fn configured_transport(
 /// The default transport on native targets: a reqwest client.
 #[cfg(not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none"))))]
 mod native {
-    use super::{Body, BodyKind, BoxError, EffectiveUrl, Request, Transport};
+    use super::{Body, BodyKind, BoxError, EffectiveUrl, NoRedirect, Request, Transport};
     use crate::client::ClientConfig;
     use crate::errors::OciDistributionError;
     use http_body_util::BodyExt;
@@ -350,13 +385,31 @@ mod native {
 
     /// Builds the default transport. This function does not use a client configuration.
     pub(super) fn default_transport() -> Transport {
-        from_reqwest(reqwest::Client::new())
+        from_reqwest(
+            reqwest::Client::new(),
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("build token transport"),
+        )
     }
 
     /// Builds the default transport from a client configuration.
     pub(super) fn configured_transport(
         config: &ClientConfig,
     ) -> Result<Transport, OciDistributionError> {
+        Ok(from_reqwest(
+            client_builder(config)?.build()?,
+            client_builder(config)?
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
+        ))
+    }
+
+    /// Applies the same HTTP configuration to both reqwest clients.
+    fn client_builder(
+        config: &ClientConfig,
+    ) -> Result<reqwest::ClientBuilder, OciDistributionError> {
         let mut client_builder = reqwest::Client::builder().user_agent(config.user_agent);
 
         #[cfg(any(
@@ -407,7 +460,7 @@ mod native {
             client_builder = client_builder.proxy(proxy);
         }
 
-        Ok(from_reqwest(client_builder.build()?))
+        Ok(client_builder)
     }
 
     #[cfg(any(
@@ -428,9 +481,13 @@ mod native {
     /// different origin, reqwest removes the credentials from the request.
     /// This function reads the final URL from `reqwest::Response::url`. It
     /// records that URL as an [`EffectiveUrl`] extension of the response.
-    fn from_reqwest(client: reqwest::Client) -> Transport {
+    fn from_reqwest(client: reqwest::Client, no_redirect: reqwest::Client) -> Transport {
         BoxCloneSyncService::new(tower::service_fn(move |request: Request| {
-            let client = client.clone();
+            let client = if request.extensions().get::<NoRedirect>().is_some() {
+                no_redirect.clone()
+            } else {
+                client.clone()
+            };
             async move {
                 let request = reqwest::Request::try_from(request)?;
                 let response = client.execute(request).await?;
@@ -472,7 +529,9 @@ mod native {
 /// this way the service and its future are `Send`, as [`Transport`] requires.
 #[cfg(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none")))]
 mod browser {
-    use super::{stream_body, BoxError, EffectiveUrl, Request, Response, Transport};
+    use super::{
+        stream_body, Body, BoxError, EffectiveUrl, NoRedirect, Request, Response, Transport,
+    };
     use crate::client::ClientConfig;
     use crate::errors::OciDistributionError;
     use bytes::Bytes;
@@ -519,6 +578,40 @@ mod browser {
         }))
     }
 
+    /// Sends a token request with Fetch. Fetch stops if the server redirects.
+    /// Reqwest does not expose this Fetch option in the browser.
+    async fn execute_without_redirect(parts: http::request::Parts) -> Result<Response, BoxError> {
+        use wasm_bindgen::JsCast;
+        use wasm_bindgen_futures::JsFuture;
+
+        let fetch_error = |_| std::io::Error::other("browser token request failed");
+        let headers = web_sys::Headers::new().map_err(fetch_error)?;
+        for (name, value) in &parts.headers {
+            headers
+                .append(name.as_str(), value.to_str()?)
+                .map_err(fetch_error)?;
+        }
+        let init = web_sys::RequestInit::new();
+        init.set_method(parts.method.as_str());
+        init.set_headers(headers.as_ref());
+        init.set_redirect(web_sys::RequestRedirect::Error);
+        let request = web_sys::Request::new_with_str_and_init(&parts.uri.to_string(), &init)
+            .map_err(fetch_error)?;
+        // Both Window and WorkerGlobalScope expose fetch on their global object.
+        let global = js_sys::global().unchecked_into::<web_sys::WorkerGlobalScope>();
+        let response = JsFuture::from(global.fetch_with_request(&request))
+            .await
+            .map_err(fetch_error)?
+            .dyn_into::<web_sys::Response>()
+            .map_err(fetch_error)?;
+        let body = JsFuture::from(response.array_buffer().map_err(fetch_error)?)
+            .await
+            .map_err(fetch_error)?;
+        Ok(http::Response::builder()
+            .status(response.status())
+            .body(Body::from(js_sys::Uint8Array::new(&body).to_vec()))?)
+    }
+
     /// Sends one request with the Fetch API and converts the response.
     ///
     /// The body of the response is a stream. A local task reads the stream
@@ -528,6 +621,9 @@ mod browser {
         parts: http::request::Parts,
         body: Bytes,
     ) -> Result<Response, BoxError> {
+        if parts.extensions.get::<NoRedirect>().is_some() {
+            return execute_without_redirect(parts).await;
+        }
         let response = client
             .request(parts.method, parts.uri.to_string())
             .headers(parts.headers)

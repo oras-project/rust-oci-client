@@ -29,10 +29,11 @@ use hyper_util::client::legacy::Client as HyperClient;
 use hyper_util::rt::TokioExecutor;
 use oci_client::client::{ClientConfig, ClientProtocol};
 use oci_client::secrets::RegistryAuth;
-use oci_client::transport::EffectiveUrl;
+use oci_client::transport::{EffectiveUrl, NoRedirect};
 use oci_client::{transport, Client, Reference};
 use tower::util::BoxCloneSyncService;
 use tower::ServiceBuilder;
+use tower_http::follow_redirect::policy::{Action, And, Attempt, Policy, Standard};
 use tower_http::follow_redirect::{FollowRedirectLayer, RequestUri};
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::prelude::*;
@@ -54,6 +55,20 @@ struct Cli {
     image: String,
 }
 
+/// Stops redirects for requests marked with `NoRedirect`.
+#[derive(Clone, Default)]
+struct RespectNoRedirect(bool);
+
+impl<Body, Error> Policy<Body, Error> for RespectNoRedirect {
+    fn on_request(&mut self, request: &mut http::Request<Body>) {
+        self.0 = request.extensions().get::<NoRedirect>().is_some();
+    }
+
+    fn redirect(&mut self, _: &Attempt<'_>) -> Result<Action, Error> {
+        Ok(if self.0 { Action::Stop } else { Action::Follow })
+    }
+}
+
 /// Builds the HTTP transport that the OCI client sends its requests through.
 fn hyper_transport() -> anyhow::Result<transport::Transport> {
     // The transport has its own TLS. This code gives the crypto provider to
@@ -73,7 +88,7 @@ fn hyper_transport() -> anyhow::Result<transport::Transport> {
         // writes the final URL into a `RequestUri` extension. This layer
         // runs after `FollowRedirectLayer`, so it copies that URL into the
         // `EffectiveUrl` extension. The OCI client reads `EffectiveUrl` for
-        // its error messages.
+        // authentication challenges and error messages.
         .map_response(|mut response: http::Response<transport::Body>| {
             if let Some(uri) = response.extensions().get::<RequestUri>().cloned() {
                 response.extensions_mut().insert(EffectiveUrl(uri.0));
@@ -84,7 +99,10 @@ fn hyper_transport() -> anyhow::Result<transport::Transport> {
         // different origin, this layer removes the `Authorization` header, as
         // reqwest does. As a result, the CDN does not get the registry
         // credentials.
-        .layer(FollowRedirectLayer::new())
+        .layer(FollowRedirectLayer::with_policy(And::<
+            RespectNoRedirect,
+            Standard,
+        >::default()))
         // The OCI client needs responses with a `transport::Body`. This layer
         // must be outside `TraceLayer`, because `TraceLayer` changes the body
         // type of the responses.

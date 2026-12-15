@@ -15,6 +15,12 @@ pub enum OciDistributionError {
         /// Response body returned by the token endpoint.
         reason: String,
     },
+    /// The registry supplied a token URL that the client does not trust.
+    #[error("Untrusted token realm for registry {registry}; check the registry and its trusted token origins")]
+    UntrustedTokenRealm {
+        /// The registry that issued the challenge.
+        registry: String,
+    },
     #[error("Failed to convert Config into ConfigFile: {0}")]
     /// Transparent wrapper around `std::string::FromUtf8Error`
     ConfigConversionError(String),
