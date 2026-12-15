@@ -171,6 +171,11 @@ pub type Transport = BoxCloneSyncService<Request, Response, BoxError>;
 /// not follow a redirect. The client ignores challenges without it. For error
 /// messages only, the client can fall back to the requested URL.
 ///
+/// For blob downloads, the client uses this extension to identify redirects
+/// and reports only the storage origin and status on failure. A custom
+/// transport should set this extension when it follows redirects and omit
+/// sensitive URLs from its own errors.
+///
 /// The default transport sets this extension on its own. A transport built
 /// on `tower_http::follow_redirect::FollowRedirectLayer` must copy the final
 /// URL from that layer's `RequestUri` extension into an `EffectiveUrl`. The

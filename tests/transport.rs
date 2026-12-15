@@ -5,11 +5,12 @@ use axum::extract::Path;
 use axum::response::{IntoResponse, Redirect};
 use axum::{routing::get, Router};
 use bytes::Bytes;
+use futures_util::StreamExt;
 use http::header::{AUTHORIZATION, USER_AGENT};
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use hyper_util::client::legacy::Client as HyperClient;
 use hyper_util::rt::TokioExecutor;
-use oci_client::client::{ClientConfig, ClientProtocol};
+use oci_client::client::{ClientConfig, ClientProtocol, LayerDescriptor};
 use oci_client::errors::OciDistributionError;
 use oci_client::secrets::RegistryAuth;
 use oci_client::transport::{EffectiveUrl, NoRedirect};
@@ -88,7 +89,7 @@ async fn spawn_redirecting_registry() -> RedirectingRegistry {
                     .unwrap()
                     .push(headers.get(AUTHORIZATION).cloned());
                 if digest == FAILING_DIGEST {
-                    (StatusCode::INTERNAL_SERVER_ERROR, "server error").into_response()
+                    (StatusCode::INTERNAL_SERVER_ERROR, "storage-body-marker").into_response()
                 } else {
                     BLOB.into_response()
                 }
@@ -108,7 +109,9 @@ async fn spawn_redirecting_registry() -> RedirectingRegistry {
                 seen.lock()
                     .unwrap()
                     .push(headers.get(AUTHORIZATION).cloned());
-                Redirect::temporary(&format!("http://{storage_address}/storage/{digest}"))
+                Redirect::temporary(&format!(
+                    "http://{storage_address}/storage/{digest}?signature=query-marker"
+                ))
             }
         }),
     );
@@ -219,37 +222,79 @@ async fn transport_follows_blob_redirects(#[case] kind: TransportKind) {
     assert_eq!(*registry.storage_authorizations.lock().unwrap(), vec![None]);
 }
 
-/// A failed blob download is reported with the URL of the server that
-/// answered it. This is the storage server, not the registry it was
-/// redirected from.
+/// Keep the storage origin for diagnostics without disclosing the signed
+/// location or any part of the storage error body.
 #[rstest]
 #[case::default_transport(TransportKind::Default)]
 #[case::hyper_transport(TransportKind::Hyper)]
 #[tokio::test]
-async fn failed_redirected_blob_names_the_storage_url(#[case] kind: TransportKind) {
+async fn failed_redirected_blob_reports_only_the_storage_origin(#[case] kind: TransportKind) {
     let registry = spawn_redirecting_registry().await;
     let client = client_with(kind);
     let reference = Reference::try_from(format!("{}/repo:latest", registry.address)).unwrap();
 
+    let errors = [
+        client
+            .pull_blob(&reference, FAILING_DIGEST, &mut Vec::new())
+            .await
+            .unwrap_err(),
+        client
+            .pull_blob_stream(&reference, FAILING_DIGEST)
+            .await
+            .err()
+            .expect("expected a stream error"),
+        client
+            .pull_blob_stream_partial(&reference, FAILING_DIGEST, 0, Some(4))
+            .await
+            .err()
+            .expect("expected a range error"),
+    ];
+    for error in errors {
+        assert!(
+            matches!(&error, OciDistributionError::ServerError { url, code: 500, .. }
+            if url == &format!("http://{}", registry.storage_address))
+        );
+        for message in [error.to_string(), format!("{error:?}")] {
+            assert!(!message.contains("query-marker"));
+            assert!(!message.contains("storage-body-marker"));
+        }
+    }
+}
+
+/// A custom transport may omit EffectiveUrl. The descriptor URL still
+/// needs the same treatment as a redirect.
+#[tokio::test]
+async fn failed_alternate_blob_url_reports_only_the_storage_origin() {
+    let service = service_fn(|request: transport::Request| async move {
+        let status = match request.uri().host().unwrap() {
+            "registry.example" => StatusCode::NOT_FOUND,
+            "storage.example" => StatusCode::FORBIDDEN,
+            host => panic!("unexpected host {host}"),
+        };
+        Ok::<_, Infallible>(
+            http::Response::builder()
+                .status(status)
+                .body(transport::Body::from("storage-body-marker"))
+                .unwrap(),
+        )
+    });
+    let client = Client::new_with_transport(ClientConfig::default(), service);
+    let reference = Reference::try_from("registry.example/repo:latest").unwrap();
+    let layer = LayerDescriptor {
+        digest: FAILING_DIGEST,
+        urls: &Some(vec![
+            "https://storage.example/blob?signature=query-marker".into()
+        ]),
+    };
     let error = client
-        .pull_blob(&reference, FAILING_DIGEST, &mut Vec::new())
+        .pull_blob(&reference, &layer, &mut Vec::new())
         .await
         .unwrap_err();
-
-    match error {
-        OciDistributionError::ServerError { url, code, .. } => {
-            assert_eq!(code, 500);
-            assert!(
-                url.contains(&registry.storage_address),
-                "the error should name the storage server: {url}"
-            );
-            assert!(
-                !url.contains(&registry.address),
-                "the error should not name the registry: {url}"
-            );
-        }
-        other => panic!("expected a ServerError, got {other:?}"),
-    }
+    assert!(
+        matches!(&error, OciDistributionError::ServerError { url, code: 403, .. }
+        if url == "https://storage.example")
+    );
+    assert!(!format!("{error:?}").contains("storage-body-marker"));
 }
 
 #[tokio::test]
@@ -756,6 +801,49 @@ impl std::fmt::Display for TestTransportError {
 }
 
 impl std::error::Error for TestTransportError {}
+
+#[rstest]
+#[case::request(false)]
+#[case::body(true)]
+#[tokio::test]
+async fn blob_transport_errors_drop_the_reqwest_url(#[case] fail_in_body: bool) {
+    let service = service_fn(move |_: transport::Request| async move {
+        let response = http::Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .body("denied")
+            .unwrap();
+        let error = reqwest::Response::from(response)
+            .error_for_status()
+            .unwrap_err()
+            .with_url(
+                "https://storage.example/blob?signature=query-marker"
+                    .parse()
+                    .unwrap(),
+            );
+        if !fail_in_body {
+            return Err(error);
+        }
+        let stream = futures_util::stream::once(async { Err::<http_body::Frame<Bytes>, _>(error) });
+        let body = transport::Body::wrap(http_body_util::StreamBody::new(stream));
+        Ok(http::Response::new(body))
+    });
+    let client = Client::new_with_transport(ClientConfig::default(), service);
+    let reference = Reference::try_from("registry.example/repo:latest").unwrap();
+    let error = client
+        .pull_blob(&reference, FAILING_DIGEST, &mut Vec::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, OciDistributionError::RequestError(err) if err.url().is_none()));
+
+    if fail_in_body {
+        let mut stream = client
+            .pull_blob_stream(&reference, FAILING_DIGEST)
+            .await
+            .unwrap();
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert!(!format!("{error:?}").contains("query-marker"));
+    }
+}
 
 #[tokio::test]
 async fn custom_transport_errors_propagate() {
