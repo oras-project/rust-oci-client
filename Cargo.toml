@@ -65,7 +65,7 @@ http-auth = { version = "0.1", default-features = false }
 http-body = "1"
 http-body-util = "0.1"
 jiff = { version = "1", default-features = false, features = ["std", "serde"] }
-oci-spec = "0.10"
+oci-spec = { git = "https://github.com/youki-dev/oci-spec-rs.git", rev = "10adf15" }
 olpc-cjson = "0.1"
 regex = "1.11"
 reqwest = { version = "0.13", default-features = false, features = [

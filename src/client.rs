@@ -3188,6 +3188,46 @@ mod test {
         Ok(())
     }
 
+    #[rstest]
+    #[case::without_port(
+        "[2001:db8::1]/org/repo:v1",
+        "https://[2001:db8::1]/v2/org/repo/tags/list"
+    )]
+    #[case::with_port("[::1]:5000/org/repo:v1", "http://[::1]:5000/v2/org/repo/tags/list")]
+    #[tokio::test]
+    async fn list_tags_accepts_ipv6_registry(
+        #[case] image: &str,
+        #[case] expected_url: &'static str,
+    ) -> anyhow::Result<()> {
+        let client = Client::new_with_transport(
+            ClientConfig {
+                protocol: ClientProtocol::HttpsExcept(vec!["[::1]:5000".to_owned()]),
+                ..Default::default()
+            },
+            tower::service_fn(move |request: transport::Request| async move {
+                assert_eq!(request.method(), Method::GET);
+                assert_eq!(request.uri().to_string(), expected_url);
+                assert_eq!(request.headers()[AUTHORIZATION], "Bearer test-token");
+                let body = r#"{"name":"org/repo","tags":["v1"]}"#;
+                Ok::<_, Infallible>(http::Response::new(transport::Body::from(body)))
+            }),
+        );
+
+        let image = Reference::try_from(image)?;
+        let response = client
+            .list_tags(
+                &image,
+                &RegistryAuth::Bearer("test-token".into()),
+                None,
+                None,
+            )
+            .await?;
+
+        assert_eq!(response.name, "org/repo");
+        assert_eq!(response.tags, vec!["v1"]);
+        Ok(())
+    }
+
     #[test]
     fn unfollowed_redirects_are_reported_as_a_transport_problem() {
         let err = validate_registry_response(
