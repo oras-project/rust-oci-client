@@ -1,7 +1,7 @@
 // Tests for the errors of the referrers tag schema fallback of `pull_referrers`.
 use axum::{
-    http::{header::CONTENT_TYPE, StatusCode, Uri},
-    response::{IntoResponse, Response},
+    http::{header::CONTENT_TYPE, Method, StatusCode, Uri},
+    response::IntoResponse,
     Router,
 };
 use oci_client::{
@@ -15,6 +15,8 @@ use tokio::net::TcpListener;
 
 const SUBJECT_DIGEST: &str =
     "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const FALLBACK_TAG: &str =
+    "sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const REFERRER_DIGEST: &str =
     "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
@@ -23,19 +25,20 @@ const REFERRER_DIGEST: &str =
 /// the client reads the fallback tag, gets `status`, `content_type` and `body`.
 /// Returns the address of the registry.
 async fn spawn(status: StatusCode, content_type: &'static str, body: String) -> String {
-    let app = Router::new().fallback(move |uri: Uri| async move {
-        let path = uri.path();
-        if path == "/v2/" {
-            StatusCode::OK.into_response()
-        } else if path.contains("/referrers/") {
-            StatusCode::NOT_FOUND.into_response()
-        } else if path.contains("/manifests/") {
-            (status, [(CONTENT_TYPE, content_type)], body).into_response()
-        } else {
-            Response::builder()
-                .status(StatusCode::NOT_IMPLEMENTED)
-                .body(format!("unexpected request for {path}").into())
-                .unwrap()
+    let referrers_path = format!("/v2/app/referrers/{SUBJECT_DIGEST}");
+    let manifest_path = format!("/v2/app/manifests/{FALLBACK_TAG}");
+    let app = Router::new().fallback(move |method: Method, uri: Uri| async move {
+        match (method, uri.path()) {
+            (Method::GET, "/v2/") => StatusCode::OK.into_response(),
+            (Method::GET, path) if path == referrers_path => StatusCode::NOT_FOUND.into_response(),
+            (Method::GET, path) if path == manifest_path => {
+                (status, [(CONTENT_TYPE, content_type)], body).into_response()
+            }
+            (method, _) => (
+                StatusCode::NOT_IMPLEMENTED,
+                format!("unexpected request: {method} {uri}"),
+            )
+                .into_response(),
         }
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
