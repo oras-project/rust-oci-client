@@ -292,6 +292,7 @@ impl Client {
             }
         };
 
+        let realm = self.config.token_realm(&auth.registry, &challenge.realm)?;
         let challenged = challenge
             .scope
             .iter()
@@ -310,7 +311,7 @@ impl Client {
             Some(token) => token,
             None => {
                 let token = self
-                    .fetch_token(&challenge, &scopes, &auth.credentials)
+                    .fetch_token(&realm, &challenge, &scopes, &auth.credentials)
                     .await?;
                 self.tokens
                     .insert_for_scopes(&auth.registry, &scopes, token.clone())
@@ -741,6 +742,14 @@ impl Client {
         }
 
         let res = self.request(Method::GET, &url)?.send().await?;
+        // Only answer a 401 from the registry. A redirect can end at another server.
+        if res.status() != StatusCode::UNAUTHORIZED
+            || !self
+                .config
+                .is_registry_response(&res, image.resolve_registry())?
+        {
+            return Ok(None);
+        }
         let dist_hdr = match res.headers().get(WWW_AUTHENTICATE) {
             Some(h) => h,
             None => return Ok(None),
@@ -760,40 +769,38 @@ impl Client {
             }
         };
 
-        // Allow for either push or pull authentication
+        let realm = self
+            .config
+            .token_realm(image.resolve_registry(), &challenge.realm)?;
         let scopes = scopes_for(image, operation);
         let token = self
-            .fetch_token(&challenge, &scopes, authentication)
+            .fetch_token(&realm, &challenge, &scopes, authentication)
             .await?;
         debug!("Successfully authorized for image '{:?}'", image);
         Ok(Some(token))
     }
 
-    /// Asks the token service that `challenge` names for a token that covers `scopes`.
+    /// Requests a token for `scopes` from the URL returned by [`ClientConfig::token_realm`].
     async fn fetch_token(
         &self,
+        realm: &Url,
         challenge: &BearerChallenge,
         scopes: &[String],
         authentication: &RegistryAuth,
     ) -> Result<RegistryTokenType> {
-        let realm = challenge.realm.as_ref();
         let service = challenge.service.as_ref();
+        debug!(origin = %realm.origin().ascii_serialization(), ?service, ?scopes, "Making authentication call");
 
-        // TODO: At some point in the future, we should support sending a secret to the
-        // server for auth. This particular workflow is for read-only public auth.
-        debug!(?realm, ?service, ?scopes, "Making authentication call");
-
-        let mut request = self.request(Method::GET, realm)?;
+        let mut request_builder = self.request(Method::GET, realm.as_str())?;
         for scope in scopes {
-            request = request.query("scope", scope);
+            request_builder = request_builder.query("scope", scope);
         }
         if let Some(service) = service {
-            request = request.query("service", service);
+            request_builder = request_builder.query("service", service);
         }
-        let auth_res = request
-            .apply_credentials(authentication)?
-            .send_once()
-            .await?;
+        let mut request = request_builder.apply_credentials(authentication)?.build()?;
+        request.extensions_mut().insert(transport::NoRedirect);
+        let auth_res = self.send_request(request).await?;
 
         match auth_res.status() {
             StatusCode::OK => {
@@ -2427,7 +2434,11 @@ impl<'a> RequestBuilderWrapper<'a> {
         let again = body.try_clone();
 
         let response = client.send_request(request_from(&parts, body)).await?;
-        if response.status() != StatusCode::UNAUTHORIZED {
+        if response.status() != StatusCode::UNAUTHORIZED
+            || !client
+                .config
+                .is_registry_response(&response, &auth.registry)?
+        {
             return Ok(response);
         }
         let sent = parts.headers.get(AUTHORIZATION);
@@ -2544,6 +2555,17 @@ pub struct ClientConfig {
     /// Which protocol the client should use
     pub protocol: ClientProtocol,
 
+    /// Extra HTTPS origins that can receive credentials for a registry.
+    /// An origin is the URL scheme, host, and port.
+    ///
+    /// Use [`Reference::resolve_registry`] to get the key. For each service,
+    /// enter only its origin, for example `https://auth.example.com:8443`.
+    /// Only add services that you trust with the registry credentials.
+    ///
+    /// The registry origin does not need an entry. Docker Hub can also use
+    /// `https://auth.docker.io` without an entry.
+    pub trusted_token_origins: HashMap<String, Vec<Url>>,
+
     /// Accept invalid hostname. Defaults to false
     #[cfg(feature = "native-tls")]
     pub accept_invalid_hostnames: bool,
@@ -2626,6 +2648,7 @@ impl Default for ClientConfig {
     fn default() -> Self {
         Self {
             protocol: ClientProtocol::default(),
+            trusted_token_origins: HashMap::new(),
             #[cfg(feature = "native-tls")]
             accept_invalid_hostnames: false,
             accept_invalid_certificates: false,
@@ -2648,6 +2671,91 @@ impl Default for ClientConfig {
 
 // URL construction helpers shared by the asynchronous and blocking clients.
 impl ClientConfig {
+    /// Builds the registry URL with the protocol set in this configuration.
+    fn registry_url(&self, registry: &str) -> Result<Url> {
+        Url::parse(&format!(
+            "{}://{registry}",
+            self.protocol.scheme_for(registry)
+        ))
+        .map_err(|e| OciDistributionError::UrlParseError(e.to_string()))
+    }
+
+    /// Tests whether the final response URL has the same origin as the registry.
+    fn is_registry_response(&self, response: &transport::Response, registry: &str) -> Result<bool> {
+        let registry_origin = self.registry_url(registry)?.origin();
+        // Unlike error reporting, authentication must not assume that the
+        // requested URL is the final URL when the transport gives no evidence.
+        Ok(response
+            .extensions()
+            .get::<transport::EffectiveUrl>()
+            .and_then(|url| Url::parse(&url.0.to_string()).ok())
+            .is_some_and(|url| {
+                matches!(url.scheme(), "http" | "https") && url.origin() == registry_origin
+            }))
+    }
+
+    /// Returns the parsed token URL if this registry can use its origin.
+    fn token_realm(&self, registry: &str, realm: &str) -> Result<Url> {
+        let rejected = || OciDistributionError::UntrustedTokenRealm {
+            registry: registry.to_owned(),
+        };
+        // Require an explicit authority; the URL parser also accepts and repairs
+        // forms such as `https:example.com` and `https:///example.com`.
+        let (_, authority_and_path) = realm.split_once("://").ok_or_else(&rejected)?;
+        let authority = authority_and_path
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default();
+        if authority.is_empty()
+            || authority.contains('@')
+            || realm.contains('\\')
+            || realm.bytes().any(|byte| byte.is_ascii_control())
+        {
+            return Err(rejected());
+        }
+        let realm = Url::parse(realm).map_err(|_| rejected())?;
+        if !matches!(realm.scheme(), "http" | "https")
+            || realm.host().is_none()
+            || !realm.username().is_empty()
+            || realm.password().is_some()
+            || realm.fragment().is_some()
+        {
+            return Err(rejected());
+        }
+
+        let registry_url = self.registry_url(registry)?;
+        let origin = realm.origin();
+        if origin == registry_url.origin() {
+            return Ok(realm);
+        }
+        let docker_hub = registry_url.scheme() == "https"
+            && registry_url.port_or_known_default() == Some(443)
+            && matches!(
+                registry_url.host_str(),
+                Some("index.docker.io" | "registry-1.docker.io")
+            )
+            && realm.host_str() == Some("auth.docker.io")
+            && realm.port_or_known_default() == Some(443);
+        let explicitly_trusted = self
+            .trusted_token_origins
+            .get(registry)
+            .is_some_and(|origins| {
+                origins.iter().any(|url| {
+                    url.scheme() == "https"
+                        && url.origin() == origin
+                        && url.path() == "/"
+                        && url.query().is_none()
+                        && url.fragment().is_none()
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                })
+            });
+        if realm.scheme() == "https" && (docker_hub || explicitly_trusted) {
+            return Ok(realm);
+        }
+        Err(rejected())
+    }
+
     /// Returns whether a request to `target` is addressed to the registry the
     /// credentials of `image` belong to.
     ///
@@ -2665,12 +2773,7 @@ impl ClientConfig {
         target: &Url,
         image: &Reference,
     ) -> Result<bool> {
-        let registry = image.resolve_registry();
-        let registry_url = Url::parse(&format!(
-            "{scheme}://{registry}",
-            scheme = self.protocol.scheme_for(registry)
-        ))
-        .map_err(|e| OciDistributionError::UrlParseError(e.to_string()))?;
+        let registry_url = self.registry_url(image.resolve_registry())?;
 
         if target.host_str() != registry_url.host_str() {
             return Ok(false);
@@ -4049,6 +4152,61 @@ mod test {
                 .expect("failed to compare the location with the registry"),
             expected
         );
+    }
+
+    #[test]
+    fn token_realm_trust_is_scoped_to_the_registry_and_uses_exact_origins() {
+        let config = ClientConfig {
+            protocol: ClientProtocol::HttpsExcept(vec!["local.example:5000".into()]),
+            trusted_token_origins: HashMap::from([(
+                "registry.example".into(),
+                vec!["https://accounts.example:8443".parse().unwrap()],
+            )]),
+            ..Default::default()
+        };
+        let docker_hub: Reference = "busybox:latest".parse().unwrap();
+        for (registry, realm, allowed) in [
+            (
+                docker_hub.resolve_registry(),
+                "https://auth.docker.io/token",
+                true,
+            ),
+            ("registry-1.docker.io", "https://auth.docker.io/token", true),
+            ("index.docker.io:444", "https://auth.docker.io/token", false),
+            ("registry.example", "https://auth.docker.io/token", false),
+            (
+                "registry.example",
+                "https://REGISTRY.example:443/token",
+                true,
+            ),
+            (
+                "registry.example",
+                "https://accounts.example:8443/token",
+                true,
+            ),
+            ("registry.example", "https://accounts.example/token", false),
+            (
+                "other.example",
+                "https://accounts.example:8443/token",
+                false,
+            ),
+            (
+                "local.example:5000",
+                "http://local.example:5000/token",
+                true,
+            ),
+            (
+                "local.example:5000",
+                "http://local.example:5001/token",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                config.token_realm(registry, realm).is_ok(),
+                allowed,
+                "{registry}: {realm}"
+            );
+        }
     }
 
     #[rstest]

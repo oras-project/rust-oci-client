@@ -12,8 +12,8 @@ use hyper_util::rt::TokioExecutor;
 use oci_client::client::{ClientConfig, ClientProtocol};
 use oci_client::errors::OciDistributionError;
 use oci_client::secrets::RegistryAuth;
-use oci_client::transport::EffectiveUrl;
-use oci_client::{transport, Client, Reference};
+use oci_client::transport::{EffectiveUrl, NoRedirect};
+use oci_client::{transport, Client, Reference, RegistryOperation};
 use rstest::rstest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -525,7 +525,11 @@ async fn custom_transport_receives_token_and_registry_requests() {
                 .unwrap()
                 .push((target.clone(), authorization.clone()));
 
-            let response = match target.as_str() {
+            assert_eq!(
+                request.extensions().get::<NoRedirect>().is_some(),
+                target == "auth.example/token"
+            );
+            let mut response = match target.as_str() {
                 "registry.example/v2/repo/tags/list" if authorization.is_none() => {
                     http::Response::builder()
                         .status(StatusCode::UNAUTHORIZED)
@@ -548,11 +552,22 @@ async fn custom_transport_receives_token_and_registry_requests() {
                     .unwrap(),
                 _ => unreachable!("unexpected request target: {target}"),
             };
+            response
+                .extensions_mut()
+                .insert(EffectiveUrl(request.uri().clone()));
             Ok::<_, Infallible>(response)
         }
     });
 
-    let client = Client::new_with_transport(ClientConfig::default(), service);
+    let config = ClientConfig {
+        trusted_token_origins: [(
+            "registry.example".to_string(),
+            vec!["https://auth.example".parse().unwrap()],
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let client = Client::new_with_transport(config, service);
     let reference = Reference::try_from("registry.example/repo:latest").unwrap();
 
     client
@@ -579,6 +594,113 @@ async fn custom_transport_receives_token_and_registry_requests() {
             ),
         ]
     );
+}
+
+#[rstest]
+#[case::untrusted_host(
+    Some("https://registry.example/v2/"),
+    "https://untrusted.example/token",
+    true
+)]
+#[case::same_host_with_untrusted_port(
+    Some("https://registry.example/v2/"),
+    "https://registry.example:444/token",
+    true
+)]
+#[case::plaintext(
+    Some("https://registry.example/v2/"),
+    "http://registry.example/token",
+    true
+)]
+#[case::relative(Some("https://registry.example/v2/"), "/token", true)]
+#[case::missing_authority(
+    Some("https://registry.example/v2/"),
+    "https:///registry.example/token",
+    true
+)]
+#[case::userinfo(
+    Some("https://registry.example/v2/"),
+    "https://u:p@registry.example/token",
+    true
+)]
+#[case::fragment(
+    Some("https://registry.example/v2/"),
+    "https://registry.example/token#fragment",
+    true
+)]
+#[case::redirected(
+    Some("https://storage.example/blob"),
+    "https://registry.example/token",
+    false
+)]
+#[case::downgraded_response(
+    Some("http://registry.example:443/v2/"),
+    "https://registry.example/token",
+    false
+)]
+#[case::missing_effective_url(None, "https://registry.example/token", false)]
+#[tokio::test]
+async fn untrusted_challenge_never_sends_a_token_request_or_retry(
+    #[case] effective_url: Option<&str>,
+    #[case] realm: &str,
+    #[case] rejected_realm: bool,
+    #[values(false, true)] explicit_auth: bool,
+) {
+    let expected_request = if explicit_auth {
+        "/v2/"
+    } else {
+        "/v2/repo/tags/list"
+    };
+    let challenge = format!(r#"Bearer realm="{realm}""#);
+    let effective_url = effective_url.map(|url| EffectiveUrl(url.parse().unwrap()));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = calls.clone();
+    let client = Client::new_with_transport(
+        ClientConfig::default(),
+        service_fn(move |request: transport::Request| {
+            assert_eq!(seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed), 0);
+            assert_eq!(request.uri().path(), expected_request);
+            assert!(!request.headers().contains_key(AUTHORIZATION));
+            let mut response = http::Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header("WWW-Authenticate", &challenge)
+                .body(transport::Body::empty())
+                .unwrap();
+            if let Some(url) = &effective_url {
+                response.extensions_mut().insert(url.clone());
+            }
+            std::future::ready(Ok::<_, Infallible>(response))
+        }),
+    );
+    let reference = "registry.example/repo:latest".parse().unwrap();
+    let auth = RegistryAuth::Basic("user".to_owned(), "password".to_owned());
+    if explicit_auth {
+        let result = client
+            .auth(&reference, &auth, RegistryOperation::Pull)
+            .await;
+        if rejected_realm {
+            assert!(
+                matches!(
+                    result,
+                    Err(OciDistributionError::UntrustedTokenRealm { .. })
+                ),
+                "{result:?}"
+            );
+        } else {
+            assert_eq!(result.unwrap(), None);
+        }
+    } else {
+        let err = client
+            .list_tags(&reference, &auth, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            matches!(err, OciDistributionError::UntrustedTokenRealm { .. }),
+            rejected_realm,
+            "{err:?}"
+        );
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
 #[tokio::test]

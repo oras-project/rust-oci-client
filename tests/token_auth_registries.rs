@@ -5,12 +5,20 @@
 //
 // The token service is `cesanta/docker_auth`. It signs the tokens with a certificate that the
 // test generates, and the registries verify the tokens with the same certificate.
-#![cfg(feature = "test-registry")]
+// The token service uses HTTPS on a separate port, so these tests need TLS.
+#![cfg(all(
+    feature = "test-registry",
+    any(
+        feature = "rustls-tls",
+        feature = "rustls-tls-no-provider",
+        feature = "native-tls"
+    )
+))]
 
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use oci_client::{
-    client::{ClientConfig, ClientProtocol, Config, ImageLayer},
+    client::{Certificate, CertificateEncoding, ClientConfig, ClientProtocol, Config, ImageLayer},
     secrets::RegistryAuth,
     Client, Reference,
 };
@@ -52,7 +60,7 @@ async fn start_token_service() -> TokenService {
     // The key is an RSA key: docker_auth 1.14.0 computes a wrong key ID for an EC key.
     let key = KeyPair::generate_rsa_for(&PKCS_RSA_SHA256, RsaKeySize::_2048)
         .expect("Failed to generate the key that signs the tokens");
-    let certificate = CertificateParams::new(Vec::<String>::new())
+    let certificate = CertificateParams::new(vec!["localhost".to_string()])
         .and_then(|params| params.self_signed(&key))
         .expect("Failed to generate the certificate that verifies the tokens")
         .pem();
@@ -60,6 +68,8 @@ async fn start_token_service() -> TokenService {
     let config = format!(
         r#"server:
   addr: ":{TOKEN_SERVICE_PORT}"
+  certificate: "{CERTIFICATE_PATH}"
+  key: "{KEY_PATH}"
 token:
   issuer: "{ISSUER}"
   expiration: 900
@@ -87,8 +97,12 @@ acl:
         .get_host_port_ipv4(TOKEN_SERVICE_PORT)
         .await
         .expect("Failed to get the port of the token service");
-    let realm = format!("http://localhost:{port}/auth");
-    wait_for_unauthorized(&realm).await;
+    let realm = format!("https://localhost:{port}/auth");
+    let probe = reqwest::Client::builder()
+        .tls_certs_merge([reqwest::Certificate::from_pem(certificate.as_bytes()).unwrap()])
+        .build()
+        .unwrap();
+    wait_for_unauthorized(&probe, &realm).await;
 
     TokenService {
         _container: container,
@@ -121,15 +135,15 @@ async fn start_registry(
         .await
         .expect("Failed to get the port of the registry");
     let registry = format!("localhost:{port}");
-    wait_for_unauthorized(&format!("http://{registry}/v2/")).await;
+    wait_for_unauthorized(&reqwest::Client::new(), &format!("http://{registry}/v2/")).await;
     (container, registry)
 }
 
 /// Waits until `url` answers `401 Unauthorized`: the server is up, and it requires
 /// authentication.
-async fn wait_for_unauthorized(url: &str) {
+async fn wait_for_unauthorized(client: &reqwest::Client, url: &str) {
     for _ in 0..150 {
-        if let Ok(response) = reqwest::get(url).await {
+        if let Ok(response) = client.get(url).send().await {
             if response.status() == reqwest::StatusCode::UNAUTHORIZED {
                 return;
             }
@@ -141,9 +155,21 @@ async fn wait_for_unauthorized(url: &str) {
 
 /// Lists the catalog, pushes an image, and lists the tags and the catalog again, all with
 /// one client. The requests need tokens for different scopes.
-async fn push_and_list(registry: &str) {
+async fn push_and_list(registry: &str, token_service: &TokenService) {
+    let origin = url::Url::parse(&token_service.realm)
+        .unwrap()
+        .origin()
+        .ascii_serialization();
     let client = Client::new(ClientConfig {
         protocol: ClientProtocol::Http,
+        trusted_token_origins: HashMap::from([(
+            registry.to_owned(),
+            vec![origin.parse().unwrap()],
+        )]),
+        extra_root_certificates: vec![Certificate {
+            encoding: CertificateEncoding::Pem,
+            data: token_service.certificate.as_bytes().to_vec(),
+        }],
         ..Default::default()
     });
     let auth = RegistryAuth::Basic(USERNAME.to_string(), PASSWORD.to_string());
@@ -211,7 +237,7 @@ auth:
     )
     .await;
 
-    push_and_list(&registry).await;
+    push_and_list(&registry, &token_service).await;
 }
 
 #[tokio::test]
@@ -244,5 +270,5 @@ async fn zot_with_token_authentication() {
     )
     .await;
 
-    push_and_list(&registry).await;
+    push_and_list(&registry, &token_service).await;
 }

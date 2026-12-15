@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use axum::{
     extract::{RawQuery, State},
     http::{HeaderMap, StatusCode, Uri},
+    response::IntoResponse,
     routing::{get, post},
     Router,
 };
@@ -31,24 +32,25 @@ type Seen = Arc<Mutex<Vec<(String, Option<String>)>>>;
 enum Refuse {
     Every(StatusCode),
     PushScope,
+    Redirect,
 }
 
 /// What the handlers of the registry share.
 #[derive(Clone)]
 struct Registry {
     seen: Seen,
-    /// The address of the token service. `None` is the address of the registry itself.
+    /// The token realm. `None` uses the registry itself.
     token_service: Option<String>,
 }
 
 fn challenge(registry: &Registry, headers: &HeaderMap) -> [(&'static str, String); 1] {
-    let host = match &registry.token_service {
-        Some(address) => address,
-        None => headers.get("Host").unwrap().to_str().unwrap(),
-    };
+    let realm = registry.token_service.clone().unwrap_or_else(|| {
+        let host = headers.get("Host").unwrap().to_str().unwrap();
+        format!("http://{host}/token")
+    });
     [(
         "WWW-Authenticate",
-        format!("Bearer realm=\"http://{host}/token\",service=\"registry\""),
+        format!("Bearer realm=\"{realm}\",service=\"registry\""),
     )]
 }
 
@@ -93,12 +95,18 @@ async fn spawn_with_token_service(
     let token = move |RawQuery(query): RawQuery| async move {
         let push = query.unwrap_or_default().contains("push");
         match (refuse, push) {
-            (Refuse::Every(status), _) => (status, TOKEN_SERVICE_REASON.to_string()),
+            (Refuse::Redirect, _) => (
+                StatusCode::TEMPORARY_REDIRECT,
+                [("Location", "/redirected-token")],
+                TOKEN_SERVICE_REASON,
+            )
+                .into_response(),
+            (Refuse::Every(status), _) => (status, TOKEN_SERVICE_REASON).into_response(),
             (Refuse::PushScope, true) => {
-                (StatusCode::UNAUTHORIZED, TOKEN_SERVICE_REASON.to_string())
+                (StatusCode::UNAUTHORIZED, TOKEN_SERVICE_REASON).into_response()
             }
             (Refuse::PushScope, false) => {
-                (StatusCode::OK, format!(r#"{{"token":"{BEARER_TOKEN}"}}"#))
+                (StatusCode::OK, format!(r#"{{"token":"{BEARER_TOKEN}"}}"#)).into_response()
             }
         }
     };
@@ -112,6 +120,10 @@ async fn spawn_with_token_service(
             ),
         )
         .route("/token", get(token))
+        .route(
+            "/redirected-token",
+            get(|| async { StatusCode::IM_A_TEAPOT }),
+        )
         .route("/v2/repo/tags/list", get(resource))
         .route("/v2/repo/blobs/uploads/", post(resource))
         .with_state(Registry {
@@ -222,13 +234,22 @@ async fn an_unreachable_token_service_is_reported() {
     let registry = spawn_with_token_service(
         Refuse::Every(StatusCode::UNAUTHORIZED),
         Seen::default(),
-        Some(token_service.clone()),
+        Some(format!("https://{token_service}/token")),
     )
     .await;
     let image = Reference::try_from(format!("{registry}/repo:latest")).unwrap();
     let auth = RegistryAuth::Basic("user".to_string(), "password".to_string());
 
-    let err = client()
+    let client = Client::new(ClientConfig {
+        protocol: ClientProtocol::Http,
+        trusted_token_origins: [(
+            registry,
+            vec![format!("https://{token_service}").parse().unwrap()],
+        )]
+        .into(),
+        ..Default::default()
+    });
+    let err = client
         .list_tags(&image, &auth, None, None)
         .await
         .unwrap_err();
@@ -237,5 +258,24 @@ async fn an_unreachable_token_service_is_reported() {
         matches!(err, OciDistributionError::RequestError(_))
             && err.to_string().contains(&token_service),
         "expected the error of the request to the token service, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn token_requests_do_not_follow_even_same_origin_redirects() {
+    let seen = Seen::default();
+    let registry = spawn(Refuse::Redirect, seen.clone()).await;
+    let image = Reference::try_from(format!("{registry}/repo:latest")).unwrap();
+    let auth = RegistryAuth::Basic("user".to_string(), "password".to_string());
+
+    let err = client()
+        .list_tags(&image, &auth, None, None)
+        .await
+        .unwrap_err();
+
+    assert_token_service_refusal(&err, StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![("/v2/repo/tags/list".to_string(), None)]
     );
 }
