@@ -152,7 +152,10 @@ pub type Transport = BoxCloneSyncService<Request, Response, BoxError>;
 /// When a transport follows one or more redirects, it can put this value in
 /// the extensions of its response. The client reads it for its error
 /// messages. If a response carries no `EffectiveUrl`, the client reports the
-/// requested URL instead.
+/// requested URL instead. For blob downloads, the client uses this extension
+/// to identify redirects and reports only the storage origin and status on
+/// failure. A custom transport should set this extension when it follows
+/// redirects and omit sensitive URLs from its own errors.
 ///
 /// The default transport sets this extension on its own. A transport built
 /// on `tower_http::follow_redirect::FollowRedirectLayer` must copy the final
