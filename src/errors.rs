@@ -106,6 +106,12 @@ pub enum OciDistributionError {
     /// is not respected by the remote registry
     #[error("OCI distribution spec violation: {0}")]
     SpecViolationError(String),
+    /// The registry supplied more pages than the client allows for one listing.
+    #[error("Registry listing exceeded the configured limit of {limit} pages")]
+    TooManyListingPages {
+        /// The configured maximum number of pages.
+        limit: usize,
+    },
     /// HTTP auth failed - user not authorized
     #[error("Not authorized: url {url}")]
     UnauthorizedError {

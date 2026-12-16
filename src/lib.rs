@@ -75,6 +75,9 @@ pub const DEFAULT_MAX_CONCURRENT_UPLOAD: usize = 16;
 /// Default value for `ClientConfig::max_concurrent_download`
 pub const DEFAULT_MAX_CONCURRENT_DOWNLOAD: usize = 16;
 
+/// Default value for `ClientConfig::max_listing_pages`.
+pub const DEFAULT_MAX_LISTING_PAGES: usize = 100;
+
 /// Default value for `ClientConfig::default_token_expiration_secs`
 pub const DEFAULT_TOKEN_EXPIRATION_SECS: usize = 60;
 
