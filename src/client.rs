@@ -1463,12 +1463,12 @@ impl Client {
         if let Some(range) = &range {
             request = request.header(RANGE, range);
         }
-        let registry_uri: http::Uri = request
+        let registry_uri = request
             .url
             .as_str()
-            .parse()
-            .map_err(|e: http::uri::InvalidUri| OciDistributionError::GenericError(Some(e.to_string())))?;
-        let mut response = request.send().await.map_err(redact_blob_error_url)?;
+            .parse::<http::Uri>()
+            .map_err(|e| OciDistributionError::GenericError(Some(e.to_string())))?;
+        let mut response = request.send_blob().await?;
         let mut alternate = None;
 
         if let Some(urls) = &layer.urls {
@@ -1490,7 +1490,7 @@ impl Client {
                     if let Some(range) = &range {
                         request = request.header(RANGE, range);
                     }
-                    response = request.send().await.map_err(redact_blob_error_url)?;
+                    response = request.send_blob().await?;
                     alternate = Some(alternate_url);
                 }
             }
@@ -2660,6 +2660,11 @@ impl<'a> RequestBuilderWrapper<'a> {
         let mut request = request_from(&parts, body);
         request.headers_mut().insert(AUTHORIZATION, authorization);
         client.send_request(request).await
+    }
+
+    /// Sends a blob request without exposing its URL in reqwest errors.
+    async fn send_blob(self) -> Result<transport::Response> {
+        self.send().await.map_err(redact_blob_error_url)
     }
 
     /// Sends the request through the transport of the client, and returns the
