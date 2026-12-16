@@ -1496,40 +1496,7 @@ impl Client {
             }
         }
 
-        let status = response.status();
-        if status.is_success() {
-            return Ok(response);
-        }
-
-        // A signed storage URL can grant temporary access to the blob. The
-        // storage server can repeat that URL in its error body. Report the
-        // origin and status without the full URL or the response body.
-        // Compare the request targets before URL parsing can normalize the path.
-        let effective = response.extensions().get::<transport::EffectiveUrl>();
-        let direct = alternate.is_none() && effective.is_some_and(|url| url.0 == registry_uri);
-        if status.is_redirection() && alternate.is_none() && (direct || effective.is_none()) {
-            // The status alone identifies an unfollowed redirect. The body can
-            // repeat the signed redirect URL, and registry_error does not need it.
-            return Err(registry_error(status, &[], &registry_url));
-        }
-        if !direct {
-            let origin = match effective {
-                Some(url) => Url::parse(&url.0.to_string()).ok(),
-                None => alternate,
-            }
-            .map(|url| url.origin().ascii_serialization())
-            .unwrap_or_else(|| "<unknown>".into());
-            return Err(OciDistributionError::ServerError {
-                code: status.as_u16(),
-                url: origin,
-                message: "blob download failed".into(),
-            });
-        }
-
-        let body = transport::collect(response.into_body())
-            .await
-            .map_err(redact_blob_error_url)?;
-        Err(registry_error(status, &body, &registry_url))
+        validate_blob_response(response, &registry_url, &registry_uri, alternate.as_ref()).await
     }
 
     /// Begins a session to push an image to registry in a monolithical way
@@ -2232,13 +2199,7 @@ pub(crate) fn registry_error(status: StatusCode, body: &[u8], url: &str) -> OciD
         )),
         // The HTTP transport must follow redirects. If a redirect gets to
         // this point, the transport did not follow it.
-        s if s.is_redirection() => OciDistributionError::ServerError {
-            code: s.as_u16(),
-            url: url.to_string(),
-            message: "the registry redirected the request, but the HTTP transport of the client \
-                      did not follow the redirect"
-                .to_string(),
-        },
+        s if s.is_redirection() => unfollowed_redirect_error(s, url),
         s if s.is_client_error() => {
             match serde_json::from_slice::<OciEnvelope>(body) {
                 // According to the OCI spec, we should see an error in the message body.
@@ -2262,6 +2223,18 @@ pub(crate) fn registry_error(status: StatusCode, body: &[u8], url: &str) -> OciD
             url: url.to_string(),
             message: String::from_utf8_lossy(body).to_string(),
         },
+    }
+}
+
+// Blob downloads use this directly so they do not have to read a redirect
+// body, which can contain a signed storage URL.
+fn unfollowed_redirect_error(status: StatusCode, url: &str) -> OciDistributionError {
+    OciDistributionError::ServerError {
+        code: status.as_u16(),
+        url: url.to_string(),
+        message: "the registry redirected the request, but the HTTP transport of the client \
+                  did not follow the redirect"
+            .to_string(),
     }
 }
 
@@ -2354,7 +2327,7 @@ fn response_url(response: &transport::Response, requested: &str) -> String {
     response
         .extensions()
         .get::<transport::EffectiveUrl>()
-        .map(|uri| uri.0.to_string())
+        .map(|effective| effective.0.to_string())
         .unwrap_or_else(|| requested.to_string())
 }
 
@@ -2389,6 +2362,54 @@ fn empty_image_index() -> OciImageIndex {
         artifact_type: None,
         annotations: None,
         manifests: vec![],
+    }
+}
+
+/// Returns a successful blob response or builds an error based on its source.
+async fn validate_blob_response(
+    response: transport::Response,
+    registry_url: &str,
+    registry_uri: &http::Uri,
+    alternate: Option<&Url>,
+) -> Result<transport::Response> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+
+    let effective = response.extensions().get::<transport::EffectiveUrl>();
+    // Compare the original URIs. Parsing as URLs can normalize distinct paths.
+    let direct = alternate.is_none() && effective.is_some_and(|url| &url.0 == registry_uri);
+    let unfollowed =
+        status.is_redirection() && (direct || (alternate.is_none() && effective.is_none()));
+    match (unfollowed, direct) {
+        (true, _) => Err(unfollowed_redirect_error(status, registry_url)),
+        (false, true) => {
+            let body = transport::collect(response.into_body())
+                .await
+                .map_err(redact_blob_error_url)?;
+            Err(registry_error(status, &body, registry_url))
+        }
+        (false, false) => {
+            // Storage error bodies can repeat signed URLs. Report only the
+            // origin and status when the source is storage or unknown.
+            let origin = match effective {
+                Some(url) => url
+                    .0
+                    .to_string()
+                    .parse::<Url>()
+                    .ok()
+                    .map(|url| url.origin()),
+                None => alternate.map(Url::origin),
+            }
+            .map(|origin| origin.ascii_serialization())
+            .unwrap_or_else(|| "<unknown>".into());
+            Err(OciDistributionError::ServerError {
+                code: status.as_u16(),
+                url: origin,
+                message: "blob download failed".into(),
+            })
+        }
     }
 }
 
@@ -3290,6 +3311,47 @@ mod test {
             is_referrers_filter_applied(applied, ARTIFACT_TYPE_FILTER),
             expected
         );
+    }
+
+    #[rstest]
+    #[case::registry(
+        Some("https://registry.example/v2/repo/blobs/digest"),
+        "https://registry.example/v2/repo/blobs/digest",
+        true
+    )]
+    #[case::unknown(None, "https://registry.example/v2/repo/blobs/digest", true)]
+    #[case::storage(
+        Some("https://storage.example/blob?signature=secret"),
+        "https://storage.example",
+        false
+    )]
+    #[tokio::test]
+    async fn test_validate_blob_response_does_not_read_redirect_body(
+        #[case] effective: Option<&str>,
+        #[case] expected_url: &str,
+        #[case] unfollowed: bool,
+    ) {
+        let registry_url = "https://registry.example/v2/repo/blobs/digest";
+        let registry_uri = registry_url.parse().unwrap();
+        let mut response = http::Response::builder().status(StatusCode::TEMPORARY_REDIRECT);
+        if let Some(url) = effective {
+            response = response.extension(transport::EffectiveUrl(url.parse().unwrap()));
+        }
+        let unreadable = futures_util::stream::poll_fn(
+            |_| -> std::task::Poll<Option<Result<Bytes, Infallible>>> {
+                panic!("a blob redirect body must not be read")
+            },
+        );
+        let response = response.body(transport::stream_body(unreadable)).unwrap();
+        let error = validate_blob_response(response, registry_url, &registry_uri, None)
+            .await
+            .expect_err("expected a redirect error");
+        let OciDistributionError::ServerError { code, url, message } = error else {
+            panic!("expected a ServerError, got {error:?}");
+        };
+        assert_eq!(code, 307);
+        assert_eq!(url, expected_url);
+        assert_eq!(message.contains("did not follow the redirect"), unfollowed);
     }
 
     #[test]
