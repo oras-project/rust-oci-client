@@ -268,7 +268,8 @@ async fn failed_redirected_blob_reports_only_the_storage_origin(#[case] kind: Tr
 async fn blob_error_compares_request_paths_without_normalizing(#[case] redirected: bool) {
     let service = service_fn(move |request: transport::Request| async move {
         let effective = if redirected {
-            // URL parsing collapses this path to the originally requested path.
+            // A URI-based transport can report this path unchanged, even though
+            // URL parsing collapses it to the originally requested path.
             format!(
                 "https://registry.example/storage/%2e%2e{}",
                 request.uri().path()

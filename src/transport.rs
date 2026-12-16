@@ -27,13 +27,12 @@
 //! If a redirect goes to a different origin (scheme, host and port), this
 //! layer removes the `Authorization` header, as reqwest does internally.
 //!
-//! Record the final response URL in an [`EffectiveUrl`] extension, even if the
+//! Record the final response URI in an [`EffectiveUrl`] extension, even if the
 //! transport did not follow a redirect. Without this extension, the client does
 //! not answer registry authentication challenges or report blob error bodies.
-//! The default transport sets this extension. `FollowRedirectLayer` records the
-//! final URL in a `tower_http::follow_redirect::RequestUri` extension
-//! instead. A transport built on `FollowRedirectLayer` must copy that URL
-//! into an `EffectiveUrl`, as the example below shows.
+//! The default transport sets `EffectiveUrl` on its own.
+//! `FollowRedirectLayer` records the final URI in a `RequestUri` extension.
+//! Copy that URI into an `EffectiveUrl`, as shown below.
 //!
 //! # Configuration
 //!
