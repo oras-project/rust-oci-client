@@ -297,6 +297,45 @@ async fn failed_alternate_blob_url_reports_only_the_storage_origin() {
     assert!(!format!("{error:?}").contains("storage-body-marker"));
 }
 
+#[rstest]
+#[case::unexpected_success(StatusCode::CREATED)]
+#[case::unsatisfiable_range(StatusCode::RANGE_NOT_SATISFIABLE)]
+#[tokio::test]
+async fn blob_range_errors_do_not_claim_an_oci_spec_violation(#[case] status: StatusCode) {
+    let service = service_fn(move |_: transport::Request| async move {
+        let mut response = http::Response::new(transport::Body::from("storage-body-marker"));
+        *response.status_mut() = status;
+        response.extensions_mut().insert(EffectiveUrl(
+            "https://storage.example/blob?signature=query-marker"
+                .parse()
+                .unwrap(),
+        ));
+        Ok::<_, Infallible>(response)
+    });
+    let client = Client::new_with_transport(ClientConfig::default(), service);
+    let reference = Reference::try_from("registry.example/repo:latest").unwrap();
+    let error = client
+        .pull_blob_stream_partial(&reference, FAILING_DIGEST, 0, Some(4))
+        .await
+        .err()
+        .expect("expected a range error");
+
+    if status.is_success() {
+        assert!(
+            matches!(&error, OciDistributionError::GenericError(Some(message))
+            if message.contains("HTTP 200 or 206") && message.contains(&status.to_string()))
+        );
+    } else {
+        assert!(matches!(
+            &error,
+            OciDistributionError::ServerError { code: 416, .. }
+        ));
+    }
+    let diagnostic = format!("{error:?}");
+    assert!(!diagnostic.contains("query-marker"));
+    assert!(!diagnostic.contains("storage-body-marker"));
+}
+
 #[tokio::test]
 async fn transport_not_following_redirects_is_reported() {
     let registry = spawn_redirecting_registry().await;

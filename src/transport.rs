@@ -172,9 +172,11 @@ pub type Transport = BoxCloneSyncService<Request, Response, BoxError>;
 /// messages only, the client can fall back to the requested URL.
 ///
 /// For blob downloads, the client uses this extension to identify redirects
-/// and reports only the storage origin and status on failure. A custom
-/// transport should set this extension when it follows redirects and omit
-/// sensitive URLs from its own errors.
+/// and reports only the storage origin and status on failure. If a custom
+/// transport follows redirects, set this extension to let the client redact
+/// blob download errors. Omit signed URLs from transport errors. For example,
+/// an S3 URL can contain a signature that grants access to a blob until the
+/// URL expires.
 ///
 /// The default transport sets this extension on its own. A transport built
 /// on `tower_http::follow_redirect::FollowRedirectLayer` must copy the final

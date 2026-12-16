@@ -1327,7 +1327,7 @@ impl Client {
         while let Some(bytes) = stream.next().await {
             let bytes = bytes
                 .map_err(transport::into_oci_error)
-                .map_err(blob_request_error)?;
+                .map_err(redact_blob_error_url)?;
             if let Some((ref mut digester, _)) = maybe_header_digester.as_mut() {
                 digester.update(&bytes);
             }
@@ -1420,6 +1420,7 @@ impl Client {
             .pull_blob_response(image, &layer, Some(offset), length)
             .await?;
 
+        // The helper already handles non-2xx statuses, including 416.
         match response.status() {
             StatusCode::OK => Ok(BlobResponse::Full(stream_from_response(
                 response, layer, true,
@@ -1427,13 +1428,15 @@ impl Client {
             StatusCode::PARTIAL_CONTENT => Ok(BlobResponse::Partial(stream_from_response(
                 response, layer, false,
             )?)),
-            status => Err(OciDistributionError::SpecViolationError(format!(
-                "Expected HTTP Status 200 or 206, got {status} instead"
-            ))),
+            // An alternate storage server does not have to implement the OCI spec.
+            status => Err(OciDistributionError::GenericError(Some(format!(
+                "Expected HTTP 200 or 206 for a blob range request, got {status}"
+            )))),
         }
     }
 
-    /// Returns a successful blob response after trying any alternate URLs.
+    /// Tries the registry and any alternate URLs. Returns only a successful response.
+    /// This helper builds download errors so callers do not need the URL.
     async fn pull_blob_response(
         &self,
         image: &Reference,
@@ -1460,7 +1463,7 @@ impl Client {
         if let Some(range) = &range {
             request = request.header(RANGE, range);
         }
-        let mut response = request.send().await.map_err(blob_request_error)?;
+        let mut response = request.send().await.map_err(redact_blob_error_url)?;
         let mut alternate = None;
 
         if let Some(urls) = &layer.urls {
@@ -1482,7 +1485,7 @@ impl Client {
                     if let Some(range) = &range {
                         request = request.header(RANGE, range);
                     }
-                    response = request.send().await.map_err(blob_request_error)?;
+                    response = request.send().await.map_err(redact_blob_error_url)?;
                     alternate = Some(alternate_url);
                 }
             }
@@ -1493,8 +1496,9 @@ impl Client {
             return Ok(response);
         }
 
-        // Storage URLs can be signed, and storage error bodies can echo the
-        // signature. Only parse error details from the registry blob endpoint.
+        // A signed storage URL can grant temporary access to the blob. The
+        // storage server can repeat that URL in its error body. Report the
+        // origin and status without the full URL or the response body.
         let requested = alternate.as_ref().map(Url::as_str).unwrap_or(&registry_url);
         let effective = Url::parse(&response_url(&response, requested)).ok();
         let direct = alternate.is_none() && effective == Url::parse(&registry_url).ok();
@@ -1511,7 +1515,7 @@ impl Client {
 
         let body = transport::collect(response.into_body())
             .await
-            .map_err(blob_request_error)?;
+            .map_err(redact_blob_error_url)?;
         Err(registry_error(status, &body, &registry_url))
     }
 
@@ -2377,7 +2381,7 @@ fn empty_image_index() -> OciImageIndex {
 
 // A transport can fail after following a redirect, before returning a
 // response or while the caller reads the body.
-fn blob_request_error(error: OciDistributionError) -> OciDistributionError {
+fn redact_blob_error_url(error: OciDistributionError) -> OciDistributionError {
     match error {
         OciDistributionError::RequestError(err) => {
             OciDistributionError::RequestError(err.without_url())
@@ -2386,7 +2390,7 @@ fn blob_request_error(error: OciDistributionError) -> OciDistributionError {
     }
 }
 
-fn blob_body_error(error: transport::BoxError) -> transport::BoxError {
+fn redact_blob_body_error_url(error: transport::BoxError) -> transport::BoxError {
     match error.downcast::<reqwest::Error>() {
         Ok(err) => Box::new(err.without_url()),
         Err(other) => other,
@@ -2408,7 +2412,7 @@ fn stream_from_response(
     let stream = response
         .into_body()
         .into_data_stream()
-        .map_err(blob_body_error)
+        .map_err(redact_blob_body_error_url)
         .map_err(std::io::Error::other);
 
     let expected_layer_digest = layer.as_layer_descriptor().digest.to_string();
