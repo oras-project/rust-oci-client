@@ -80,7 +80,6 @@ thiserror = "2"
 tokio = { version = "1", features = ["macros", "io-util", "sync"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tracing = { version = "0.1", features = ['log'] }
-unicase = "2.8"
 url = "2"
 web-time = "1"
 
@@ -102,7 +101,14 @@ futures-channel = { version = "0.3", features = ["sink"] }
 wasm-bindgen-futures = "0.4"
 wasm-bindgen = "0.2"
 js-sys = "0.3"
-web-sys = { version = "0.3", features = ["Headers", "Request", "RequestInit", "RequestRedirect", "Response", "WorkerGlobalScope"] }
+web-sys = { version = "0.3", features = [
+  "Headers",
+  "Request",
+  "RequestInit",
+  "RequestRedirect",
+  "Response",
+  "WorkerGlobalScope",
+] }
 
 [dev-dependencies]
 assert-json-diff = "2.0"
