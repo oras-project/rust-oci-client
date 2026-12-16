@@ -1310,7 +1310,7 @@ impl Client {
         layer: impl AsLayerDescriptor,
         out: T,
     ) -> Result<()> {
-        let (response, url) = self.pull_blob_response(image, &layer, None, None).await?;
+        let response = self.pull_blob_response(image, &layer, None, None).await?;
 
         let mut maybe_header_digester = digest_header_value(response.headers().clone())?
             .map(|digest| Digester::new(&digest).map(|d| (d, digest)))
@@ -1320,18 +1320,14 @@ impl Client {
         let layer_digest = layer.as_layer_descriptor().digest.to_string();
         let mut layer_digester = Digester::new(&layer_digest)?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let effective_url = response_url(&response, &url);
-            let body = transport::collect(response.into_body()).await?;
-            return validate_registry_response(status, &body, &effective_url);
-        }
         let mut stream = response.into_body().into_data_stream();
 
         let mut out = pin!(out);
 
         while let Some(bytes) = stream.next().await {
-            let bytes = bytes.map_err(transport::into_oci_error)?;
+            let bytes = bytes
+                .map_err(transport::into_oci_error)
+                .map_err(redact_blob_error_url)?;
             if let Some((ref mut digester, _)) = maybe_header_digester.as_mut() {
                 digester.update(&bytes);
             }
@@ -1400,8 +1396,8 @@ impl Client {
         image: &Reference,
         layer: impl AsLayerDescriptor,
     ) -> Result<SizedStream> {
-        let (response, url) = self.pull_blob_response(image, &layer, None, None).await?;
-        stream_from_response(response, &url, layer, true).await
+        let response = self.pull_blob_response(image, &layer, None, None).await?;
+        stream_from_response(response, layer, true)
     }
 
     /// Stream a single layer from an OCI registry starting with a byte offset. This can be used to
@@ -1420,38 +1416,34 @@ impl Client {
         offset: u64,
         length: Option<u64>,
     ) -> Result<BlobResponse> {
-        let (response, url) = self
+        let response = self
             .pull_blob_response(image, &layer, Some(offset), length)
             .await?;
 
-        let status = response.status();
-        match status {
-            StatusCode::OK => Ok(BlobResponse::Full(
-                stream_from_response(response, &url, &layer, true).await?,
-            )),
-            StatusCode::PARTIAL_CONTENT => Ok(BlobResponse::Partial(
-                stream_from_response(response, &url, &layer, false).await?,
-            )),
-            _ => {
-                let effective_url = response_url(&response, &url);
-                let body = transport::collect(response.into_body()).await?;
-                Err(registry_error(status, &body, &effective_url))
-            }
+        // The helper already handles non-2xx statuses, including 416.
+        match response.status() {
+            StatusCode::OK => Ok(BlobResponse::Full(stream_from_response(
+                response, layer, true,
+            )?)),
+            StatusCode::PARTIAL_CONTENT => Ok(BlobResponse::Partial(stream_from_response(
+                response, layer, false,
+            )?)),
+            // An alternate storage server does not have to implement the OCI spec.
+            status => Err(OciDistributionError::GenericError(Some(format!(
+                "Expected HTTP 200 or 206 for a blob range request, got {status}"
+            )))),
         }
     }
 
-    /// Pull a single layer from an OCI registry.
-    ///
-    /// Returns the response and the URL that the response came from. This URL
-    /// is the blob URL of the registry, or one of the alternate URLs of the
-    /// layer.
+    /// Tries the registry and any alternate URLs. Returns only a successful response.
+    /// This helper builds download errors so callers do not need the URL.
     async fn pull_blob_response(
         &self,
         image: &Reference,
         layer: impl AsLayerDescriptor,
         offset: Option<u64>,
         length: Option<u64>,
-    ) -> Result<(transport::Response, String)> {
+    ) -> Result<transport::Response> {
         let layer = layer.as_layer_descriptor();
         let range = match (offset, length) {
             (Some(offset), Some(length)) => {
@@ -1462,16 +1454,22 @@ impl Client {
             (None, _) => None,
         };
 
-        let mut url = self.config.to_v2_blob_url(image, layer.digest);
+        let registry_url = self.config.to_v2_blob_url(image, layer.digest);
         let mut request = self
-            .request(Method::GET, &url)?
+            .request(Method::GET, &registry_url)?
             .apply_accept(MIME_TYPES_DISTRIBUTION_MANIFEST)
             .apply_auth(image, RegistryOperation::Pull)
             .await?;
         if let Some(range) = &range {
             request = request.header(RANGE, range);
         }
-        let mut response = request.send().await?;
+        let registry_uri = request
+            .url
+            .as_str()
+            .parse::<http::Uri>()
+            .map_err(|e| OciDistributionError::GenericError(Some(e.to_string())))?;
+        let mut response = request.send_blob().await?;
+        let mut alternate = None;
 
         if let Some(urls) = &layer.urls {
             for alternate_url in urls {
@@ -1492,13 +1490,13 @@ impl Client {
                     if let Some(range) = &range {
                         request = request.header(RANGE, range);
                     }
-                    response = request.send().await?;
-                    url = alternate_url.into();
+                    response = request.send_blob().await?;
+                    alternate = Some(alternate_url);
                 }
             }
         }
 
-        Ok((response, url))
+        validate_blob_response(response, &registry_url, &registry_uri, alternate.as_ref()).await
     }
 
     /// Begins a session to push an image to registry in a monolithical way
@@ -2201,13 +2199,7 @@ pub(crate) fn registry_error(status: StatusCode, body: &[u8], url: &str) -> OciD
         )),
         // The HTTP transport must follow redirects. If a redirect gets to
         // this point, the transport did not follow it.
-        s if s.is_redirection() => OciDistributionError::ServerError {
-            code: s.as_u16(),
-            url: url.to_string(),
-            message: "the registry redirected the request, but the HTTP transport of the client \
-                      did not follow the redirect"
-                .to_string(),
-        },
+        s if s.is_redirection() => unfollowed_redirect_error(s, url),
         s if s.is_client_error() => {
             match serde_json::from_slice::<OciEnvelope>(body) {
                 // According to the OCI spec, we should see an error in the message body.
@@ -2231,6 +2223,18 @@ pub(crate) fn registry_error(status: StatusCode, body: &[u8], url: &str) -> OciD
             url: url.to_string(),
             message: String::from_utf8_lossy(body).to_string(),
         },
+    }
+}
+
+// Blob downloads use this directly so they do not have to read a redirect
+// body, which can contain a signed storage URL.
+fn unfollowed_redirect_error(status: StatusCode, url: &str) -> OciDistributionError {
+    OciDistributionError::ServerError {
+        code: status.as_u16(),
+        url: url.to_string(),
+        message: "the registry redirected the request, but the HTTP transport of the client \
+                  did not follow the redirect"
+            .to_string(),
     }
 }
 
@@ -2323,7 +2327,7 @@ fn response_url(response: &transport::Response, requested: &str) -> String {
     response
         .extensions()
         .get::<transport::EffectiveUrl>()
-        .map(|uri| uri.0.to_string())
+        .map(|effective| effective.0.to_string())
         .unwrap_or_else(|| requested.to_string())
 }
 
@@ -2361,31 +2365,88 @@ fn empty_image_index() -> OciImageIndex {
     }
 }
 
-/// Converts a response into a stream
-///
-/// `url` is the URL that the response came from. The function uses it only in
-/// error messages.
-async fn stream_from_response(
+/// Returns a successful blob response or builds an error based on its source.
+async fn validate_blob_response(
     response: transport::Response,
-    url: &str,
+    registry_url: &str,
+    registry_uri: &http::Uri,
+    alternate: Option<&Url>,
+) -> Result<transport::Response> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+
+    let effective = response.extensions().get::<transport::EffectiveUrl>();
+    // Compare the original URIs. Parsing as URLs can normalize distinct paths.
+    let direct = alternate.is_none() && effective.is_some_and(|url| &url.0 == registry_uri);
+    let unfollowed =
+        status.is_redirection() && (direct || (alternate.is_none() && effective.is_none()));
+    match (unfollowed, direct) {
+        (true, _) => Err(unfollowed_redirect_error(status, registry_url)),
+        (false, true) => {
+            let body = transport::collect(response.into_body())
+                .await
+                .map_err(redact_blob_error_url)?;
+            Err(registry_error(status, &body, registry_url))
+        }
+        (false, false) => {
+            // Storage error bodies can repeat signed URLs. Report only the
+            // origin and status when the source is storage or unknown.
+            let origin = match effective {
+                Some(url) => url
+                    .0
+                    .to_string()
+                    .parse::<Url>()
+                    .ok()
+                    .map(|url| url.origin()),
+                None => alternate.map(Url::origin),
+            }
+            .map(|origin| origin.ascii_serialization())
+            .unwrap_or_else(|| "<unknown>".into());
+            Err(OciDistributionError::ServerError {
+                code: status.as_u16(),
+                url: origin,
+                message: "blob download failed".into(),
+            })
+        }
+    }
+}
+
+// A transport can fail after following a redirect, before returning a
+// response or while the caller reads the body.
+fn redact_blob_error_url(error: OciDistributionError) -> OciDistributionError {
+    match error {
+        OciDistributionError::RequestError(err) => {
+            OciDistributionError::RequestError(err.without_url())
+        }
+        other => other,
+    }
+}
+
+fn redact_blob_body_error_url(error: transport::BoxError) -> transport::BoxError {
+    match error.downcast::<reqwest::Error>() {
+        Ok(err) => Box::new(err.without_url()),
+        Err(other) => other,
+    }
+}
+
+/// Converts a successful blob response into a stream.
+fn stream_from_response(
+    response: transport::Response,
     layer: impl AsLayerDescriptor,
     verify: bool,
 ) -> Result<SizedStream> {
-    let status = response.status();
-    let effective_url = response_url(&response, url);
     let headers = response.headers().clone();
     let content_length = response
         .body()
         .size_hint()
         .exact()
         .or_else(|| content_length_header(&headers));
-    if !status.is_success() {
-        let body = transport::collect(response.into_body()).await?;
-        return Err(registry_error(status, &body, &effective_url));
-    }
     let stream = response
         .into_body()
         .into_data_stream()
+        .map_err(redact_blob_body_error_url)
         .map_err(std::io::Error::other);
 
     let expected_layer_digest = layer.as_layer_descriptor().digest.to_string();
@@ -2622,12 +2683,16 @@ impl<'a> RequestBuilderWrapper<'a> {
         client.send_request(request).await
     }
 
+    /// Sends a blob request without exposing its URL in reqwest errors.
+    async fn send_blob(self) -> Result<transport::Response> {
+        self.send().await.map_err(redact_blob_error_url)
+    }
+
     /// Sends the request through the transport of the client, and returns the
     /// response whatever its status is.
     async fn send_once(self) -> Result<transport::Response> {
         let client = self.client;
-        let request = self.build()?;
-        client.send_request(request).await
+        client.send_request(self.build()?).await
     }
 }
 
@@ -3246,6 +3311,47 @@ mod test {
             is_referrers_filter_applied(applied, ARTIFACT_TYPE_FILTER),
             expected
         );
+    }
+
+    #[rstest]
+    #[case::registry(
+        Some("https://registry.example/v2/repo/blobs/digest"),
+        "https://registry.example/v2/repo/blobs/digest",
+        true
+    )]
+    #[case::unknown(None, "https://registry.example/v2/repo/blobs/digest", true)]
+    #[case::storage(
+        Some("https://storage.example/blob?signature=secret"),
+        "https://storage.example",
+        false
+    )]
+    #[tokio::test]
+    async fn test_validate_blob_response_does_not_read_redirect_body(
+        #[case] effective: Option<&str>,
+        #[case] expected_url: &str,
+        #[case] unfollowed: bool,
+    ) {
+        let registry_url = "https://registry.example/v2/repo/blobs/digest";
+        let registry_uri = registry_url.parse().unwrap();
+        let mut response = http::Response::builder().status(StatusCode::TEMPORARY_REDIRECT);
+        if let Some(url) = effective {
+            response = response.extension(transport::EffectiveUrl(url.parse().unwrap()));
+        }
+        let unreadable = futures_util::stream::poll_fn(
+            |_| -> std::task::Poll<Option<Result<Bytes, Infallible>>> {
+                panic!("a blob redirect body must not be read")
+            },
+        );
+        let response = response.body(transport::stream_body(unreadable)).unwrap();
+        let error = validate_blob_response(response, registry_url, &registry_uri, None)
+            .await
+            .expect_err("expected a redirect error");
+        let OciDistributionError::ServerError { code, url, message } = error else {
+            panic!("expected a ServerError, got {error:?}");
+        };
+        assert_eq!(code, 307);
+        assert_eq!(url, expected_url);
+        assert_eq!(message.contains("did not follow the redirect"), unfollowed);
     }
 
     #[test]
