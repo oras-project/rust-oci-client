@@ -45,7 +45,8 @@ use crate::transport::{self, Transport};
 use crate::Reference;
 
 pub use crate::{
-    DEFAULT_MAX_CONCURRENT_DOWNLOAD, DEFAULT_MAX_CONCURRENT_UPLOAD, DEFAULT_TOKEN_EXPIRATION_SECS,
+    DEFAULT_MAX_CONCURRENT_DOWNLOAD, DEFAULT_MAX_CONCURRENT_UPLOAD, DEFAULT_MAX_LISTING_PAGES,
+    DEFAULT_TOKEN_EXPIRATION_SECS,
 };
 use crate::{DEFAULT_USER_AGENT, MIME_TYPES_DISTRIBUTION_MANIFEST, PUSH_CHUNK_MAX_SIZE};
 
@@ -365,7 +366,8 @@ impl Client {
     ///   tag of this page.
     ///
     /// The response starts after the tag `last`, if it is given. A `Link`
-    /// header that points to another origin is an error.
+    /// header that points to another origin is an error. Automatic pagination
+    /// is subject to [`ClientConfig::max_listing_pages`].
     pub async fn list_tags(
         &self,
         image: &Reference,
@@ -387,12 +389,15 @@ impl Client {
             request = request.query("last", last);
         }
         let scopes = scopes_for(image, op);
+        let mut limit = ListingPageLimit::new(self.config.max_listing_pages);
+        limit.reserve_page()?;
         let (mut response, mut next): (TagResponse, _) =
             self.get_listing_page(image, &scopes, request, &url).await?;
 
         // A caller that gives a page size asks for one page.
         if n.is_none() {
             while let Some(url) = next {
+                limit.reserve_page()?;
                 let request = self.request(Method::GET, &url)?;
                 let (page, link): (TagResponse, _) =
                     self.get_listing_page(image, &scopes, request, &url).await?;
@@ -1923,7 +1928,8 @@ impl Client {
     ///
     /// If the native API answers with a `Link` header for a next page, the client
     /// follows it, and the returned index has the referrers of every page. A `Link`
-    /// header that points to another origin is an error.
+    /// header that points to another origin is an error. Automatic pagination
+    /// is subject to [`ClientConfig::max_listing_pages`].
     ///
     /// [oci-referrers]: https://github.com/opencontainers/distribution-spec/blob/main/spec.md#listing-referrers
     /// [oci-tag-schema]: https://github.com/opencontainers/distribution-spec/blob/main/spec.md#referrers-tag-schema
@@ -1937,7 +1943,9 @@ impl Client {
 
         // The index of the first page, with the referrers of the later pages added to it.
         let mut index: Option<OciImageIndex> = None;
+        let mut limit = ListingPageLimit::new(self.config.max_listing_pages);
         loop {
+            limit.reserve_page()?;
             let res = self
                 .request(Method::GET, &url)?
                 .apply_accept(MIME_TYPES_DISTRIBUTION_MANIFEST)
@@ -2094,7 +2102,8 @@ impl Client {
     ///   repository of this page.
     ///
     /// The response starts after the repository `last`, if it is given. A
-    /// `Link` header that points to another origin is an error.
+    /// `Link` header that points to another origin is an error. Automatic
+    /// pagination is subject to [`ClientConfig::max_listing_pages`].
     pub async fn catalog(
         &self,
         image: &Reference,
@@ -2115,12 +2124,15 @@ impl Client {
             request = request.query("last", last);
         }
         let scopes = [CATALOG_SCOPE.to_string()];
+        let mut limit = ListingPageLimit::new(self.config.max_listing_pages);
+        limit.reserve_page()?;
         let (mut response, mut next): (CatalogResponse, _) =
             self.get_listing_page(image, &scopes, request, &url).await?;
 
         // A caller that gives a page size asks for one page.
         if n.is_none() {
             while let Some(url) = next {
+                limit.reserve_page()?;
                 let request = self.request(Method::GET, &url)?;
                 let (page, link): (CatalogResponse, _) =
                     self.get_listing_page(image, &scopes, request, &url).await?;
@@ -2236,6 +2248,34 @@ pub(crate) fn validate_registry_response(status: StatusCode, body: &[u8], url: &
 async fn response_text(response: transport::Response) -> Result<String> {
     let body = transport::collect(response.into_body()).await?;
     Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+/// Counts each page request, including the first, against a per-listing limit.
+struct ListingPageLimit {
+    max_pages: usize,
+    pages: usize,
+}
+
+impl ListingPageLimit {
+    fn new(max_pages: usize) -> Self {
+        Self {
+            max_pages,
+            pages: 0,
+        }
+    }
+
+    /// Reserves one page before the client sends the request.
+    fn reserve_page(&mut self) -> Result<()> {
+        if self.max_pages != 0 {
+            if self.pages == self.max_pages {
+                return Err(OciDistributionError::TooManyListingPages {
+                    limit: self.max_pages,
+                });
+            }
+            self.pages += 1;
+        }
+        Ok(())
+    }
 }
 
 /// Returns the URL of the next page of a listing.
@@ -2731,6 +2771,13 @@ pub struct ClientConfig {
     /// This defaults to [`DEFAULT_MAX_CONCURRENT_DOWNLOAD`].
     pub max_concurrent_download: usize,
 
+    /// Maximum pages to fetch per tag, catalog, or referrers listing, including
+    /// the first page. Defaults to [`DEFAULT_MAX_LISTING_PAGES`]. Set to 0 for no limit.
+    ///
+    /// If there is another page after the limit is reached, the client returns
+    /// [`OciDistributionError::TooManyListingPages`] instead of a partial listing.
+    pub max_listing_pages: usize,
+
     /// Default token expiration in seconds, to use when the token claim
     /// doesn't provide a value.
     ///
@@ -2782,6 +2829,7 @@ impl Default for ClientConfig {
             platform_resolver: Some(Box::new(current_platform_resolver)),
             max_concurrent_upload: DEFAULT_MAX_CONCURRENT_UPLOAD,
             max_concurrent_download: DEFAULT_MAX_CONCURRENT_DOWNLOAD,
+            max_listing_pages: DEFAULT_MAX_LISTING_PAGES,
             default_token_expiration_secs: DEFAULT_TOKEN_EXPIRATION_SECS,
             read_timeout: None,
             connect_timeout: None,

@@ -63,8 +63,13 @@ async fn spawn(respond: fn(&str, &str) -> Response) -> Registry {
 }
 
 fn client() -> Client {
+    client_with_page_limit(ClientConfig::default().max_listing_pages)
+}
+
+fn client_with_page_limit(max_listing_pages: usize) -> Client {
     Client::new(ClientConfig {
         protocol: ClientProtocol::Http,
+        max_listing_pages,
         ..Default::default()
     })
 }
@@ -110,10 +115,10 @@ async fn list_tags_follows_relative_links() {
     })
     .await;
 
-    let response = client()
+    let response = client_with_page_limit(3)
         .list_tags(&registry.reference(), &RegistryAuth::Anonymous, None, None)
         .await
-        .expect("expected the tag list");
+        .expect("a listing that ends at the page limit succeeds");
 
     assert_eq!("app", response.name);
     assert_eq!(vec!["a", "b", "c", "d", "e"], response.tags);
@@ -123,6 +128,30 @@ async fn list_tags_follows_relative_links() {
             "/v2/app/tags/list?n=2&last=b",
             "/v2/app/tags/list?n=2&last=d",
         ],
+        registry.requests()
+    );
+}
+
+#[tokio::test]
+async fn list_tags_stops_at_the_page_limit() {
+    let registry = spawn(|request, _| match request {
+        "/v2/app/tags/list" => tags(r#""a""#, Some("?page=2")),
+        "/v2/app/tags/list?page=2" => tags(r#""b""#, Some("?page=3")),
+        other => unexpected(other),
+    })
+    .await;
+
+    let error = client_with_page_limit(2)
+        .list_tags(&registry.reference(), &RegistryAuth::Anonymous, None, None)
+        .await
+        .expect_err("expected the tag listing to exceed the limit");
+
+    assert!(matches!(
+        error,
+        OciDistributionError::TooManyListingPages { limit: 2 }
+    ));
+    assert_eq!(
+        vec!["/v2/app/tags/list", "/v2/app/tags/list?page=2"],
         registry.requests()
     );
 }
@@ -260,16 +289,39 @@ async fn catalog_follows_absolute_links_to_the_registry() {
     })
     .await;
 
-    let response = client()
+    let response = client_with_page_limit(0)
         .catalog(&registry.reference(), &RegistryAuth::Anonymous, None, None)
         .await
-        .expect("expected the catalog");
+        .expect("a zero limit permits pagination");
 
     assert_eq!(vec!["a", "b", "c"], response.repositories);
     assert_eq!(
         vec!["/v2/_catalog", "/v2/_catalog?last=b&n=2"],
         registry.requests()
     );
+}
+
+#[tokio::test]
+async fn catalog_stops_at_the_page_limit() {
+    let registry = spawn(|request, _| match request {
+        "/v2/_catalog" => page(
+            r#"{"repositories":["a"]}"#,
+            Some(r#"<?page=2>; rel="next""#.to_string()),
+        ),
+        other => unexpected(other),
+    })
+    .await;
+
+    let error = client_with_page_limit(1)
+        .catalog(&registry.reference(), &RegistryAuth::Anonymous, None, None)
+        .await
+        .expect_err("expected the catalog listing to exceed the limit");
+
+    assert!(matches!(
+        error,
+        OciDistributionError::TooManyListingPages { limit: 1 }
+    ));
+    assert_eq!(vec!["/v2/_catalog"], registry.requests());
 }
 
 /// With a page size, the catalog is one page, and the link is not followed.
@@ -352,4 +404,28 @@ async fn pull_referrers_follows_links() {
         digests
     );
     assert_eq!(2, registry.requests().len(), "{:?}", registry.requests());
+}
+
+#[tokio::test]
+async fn pull_referrers_stops_at_the_page_limit() {
+    let path = format!("/v2/app/referrers/{SUBJECT_DIGEST}");
+    let registry = spawn(|request, _| {
+        if request == format!("/v2/app/referrers/{SUBJECT_DIGEST}") {
+            referrers(&["b"], Some("?page=2"))
+        } else {
+            unexpected(request)
+        }
+    })
+    .await;
+
+    let error = client_with_page_limit(1)
+        .pull_referrers(&registry.reference(), None)
+        .await
+        .expect_err("expected the referrers listing to exceed the limit");
+
+    assert!(matches!(
+        error,
+        OciDistributionError::TooManyListingPages { limit: 1 }
+    ));
+    assert_eq!(vec![path], registry.requests());
 }
