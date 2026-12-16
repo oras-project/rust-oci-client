@@ -1505,17 +1505,20 @@ impl Client {
         // storage server can repeat that URL in its error body. Report the
         // origin and status without the full URL or the response body.
         // Compare the request targets before URL parsing can normalize the path.
-        let direct = alternate.is_none()
-            && response
-                .extensions()
-                .get::<transport::EffectiveUrl>()
-                .is_none_or(|effective| effective.0 == registry_uri);
+        let effective = response.extensions().get::<transport::EffectiveUrl>();
+        let direct = alternate.is_none() && effective.is_some_and(|url| url.0 == registry_uri);
+        if status.is_redirection() && alternate.is_none() && (direct || effective.is_none()) {
+            // The status alone identifies an unfollowed redirect. The body can
+            // repeat the signed redirect URL, and registry_error does not need it.
+            return Err(registry_error(status, &[], &registry_url));
+        }
         if !direct {
-            let requested = alternate.as_ref().map(Url::as_str).unwrap_or(&registry_url);
-            let origin = Url::parse(&response_url(&response, requested))
-                .ok()
-                .map(|url| url.origin().ascii_serialization())
-                .unwrap_or_else(|| "<unknown>".into());
+            let origin = match effective {
+                Some(url) => Url::parse(&url.0.to_string()).ok(),
+                None => alternate,
+            }
+            .map(|url| url.origin().ascii_serialization())
+            .unwrap_or_else(|| "<unknown>".into());
             return Err(OciDistributionError::ServerError {
                 code: status.as_u16(),
                 url: origin,

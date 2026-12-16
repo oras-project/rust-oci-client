@@ -27,11 +27,10 @@
 //! If a redirect goes to a different origin (scheme, host and port), this
 //! layer removes the `Authorization` header, as reqwest does internally.
 //!
-//! The transport must record the URL that produced a registry authentication
-//! challenge in an [`EffectiveUrl`] extension, even if it did not redirect.
-//! The client does not answer challenges without this extension. For error
-//! messages only, it reports the requested URL if the extension is missing.
-//! The default transport sets `EffectiveUrl` on registry responses. `FollowRedirectLayer` records the
+//! Record the final response URL in an [`EffectiveUrl`] extension, even if the
+//! transport did not follow a redirect. Without this extension, the client does
+//! not answer registry authentication challenges or report blob error bodies.
+//! The default transport sets this extension. `FollowRedirectLayer` records the
 //! final URL in a `tower_http::follow_redirect::RequestUri` extension
 //! instead. A transport built on `FollowRedirectLayer` must copy that URL
 //! into an `EffectiveUrl`, as the example below shows.
@@ -168,15 +167,14 @@ pub type Transport = BoxCloneSyncService<Request, Response, BoxError>;
 /// The URL that a response came from, after the transport followed redirects.
 ///
 /// Set this on registry authentication challenges even when the response did
-/// not follow a redirect. The client ignores challenges without it. For error
-/// messages only, the client can fall back to the requested URL.
+/// not follow a redirect. The client ignores challenges without it.
 ///
-/// For blob downloads, the client uses this extension to identify redirects
-/// and reports only the storage origin and status on failure. If a custom
-/// transport follows redirects, set this extension to let the client redact
-/// blob download errors. Omit signed URLs from transport errors. For example,
-/// an S3 URL can contain a signature that grants access to a blob until the
-/// URL expires.
+/// Set this on both direct and redirected blob responses. The client reads an
+/// error body only if the extension confirms that the registry answered the
+/// blob request directly.
+///
+/// Omit signed URLs from transport errors. For example, an S3 URL can contain
+/// a signature that grants access to a blob until the URL expires.
 ///
 /// The default transport sets this extension on its own. A transport built
 /// on `tower_http::follow_redirect::FollowRedirectLayer` must copy the final

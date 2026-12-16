@@ -306,6 +306,46 @@ async fn blob_error_compares_request_paths_without_normalizing(#[case] redirecte
     }
 }
 
+#[rstest]
+#[case::confirmed_registry(true)]
+#[case::unknown_source(false)]
+#[tokio::test]
+async fn blob_error_body_requires_a_confirmed_registry_response(#[case] confirmed: bool) {
+    let service = service_fn(move |request: transport::Request| async move {
+        let mut response = http::Response::builder().status(StatusCode::FORBIDDEN);
+        let body = if confirmed {
+            response = response.extension(EffectiveUrl(request.uri().clone()));
+            transport::Body::from(r#"{"errors":[{"code":"DENIED","message":"access denied"}]}"#)
+        } else {
+            let unreadable = futures_util::stream::poll_fn(
+                |_| -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Infallible>>> {
+                    panic!("a blob error body from an unknown source must not be read")
+                },
+            );
+            transport::Body::wrap(http_body_util::StreamBody::new(unreadable))
+        };
+        Ok::<_, Infallible>(response.body(body).unwrap())
+    });
+    let client = Client::new_with_transport(ClientConfig::default(), service);
+    let reference = Reference::try_from("registry.example/repo:latest").unwrap();
+    let error = client
+        .pull_blob(&reference, FAILING_DIGEST, &mut Vec::new())
+        .await
+        .unwrap_err();
+
+    if confirmed {
+        assert!(
+            matches!(error, OciDistributionError::RegistryError { envelope, .. }
+            if envelope.errors[0].message == "access denied")
+        );
+    } else {
+        assert!(
+            matches!(error, OciDistributionError::ServerError { code: 403, url, .. }
+            if url == "<unknown>")
+        );
+    }
+}
+
 /// A custom transport may omit EffectiveUrl. The descriptor URL still
 /// needs the same treatment as a redirect.
 #[tokio::test]
