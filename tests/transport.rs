@@ -261,6 +261,51 @@ async fn failed_redirected_blob_reports_only_the_storage_origin(#[case] kind: Tr
     }
 }
 
+#[rstest]
+#[case::direct(false)]
+#[case::different_path(true)]
+#[tokio::test]
+async fn blob_error_compares_request_paths_without_normalizing(#[case] redirected: bool) {
+    let service = service_fn(move |request: transport::Request| async move {
+        let effective = if redirected {
+            // URL parsing collapses this path to the originally requested path.
+            format!(
+                "https://registry.example/storage/%2e%2e{}",
+                request.uri().path()
+            )
+            .parse()
+            .unwrap()
+        } else {
+            request.uri().clone()
+        };
+        Ok::<_, Infallible>(
+            http::Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .extension(EffectiveUrl(effective))
+                .body(transport::Body::from("error-body-marker"))
+                .unwrap(),
+        )
+    });
+    let client = Client::new_with_transport(ClientConfig::default(), service);
+    let reference = Reference::try_from("registry.example/repo:latest").unwrap();
+    let error = client
+        .pull_blob(&reference, FAILING_DIGEST, &mut Vec::new())
+        .await
+        .unwrap_err();
+
+    let OciDistributionError::ServerError { code, url, message } = error else {
+        panic!("expected a ServerError, got {error:?}");
+    };
+    assert_eq!(code, 403);
+    if redirected {
+        assert_eq!(url, "https://registry.example");
+        assert!(!message.contains("error-body-marker"));
+    } else {
+        assert!(url.ends_with(FAILING_DIGEST));
+        assert_eq!(message, "error-body-marker");
+    }
+}
+
 /// A custom transport may omit EffectiveUrl. The descriptor URL still
 /// needs the same treatment as a redirect.
 #[tokio::test]

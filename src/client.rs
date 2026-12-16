@@ -1463,6 +1463,11 @@ impl Client {
         if let Some(range) = &range {
             request = request.header(RANGE, range);
         }
+        let registry_uri: http::Uri = request
+            .url
+            .as_str()
+            .parse()
+            .map_err(|e: http::uri::InvalidUri| OciDistributionError::GenericError(Some(e.to_string())))?;
         let mut response = request.send().await.map_err(redact_blob_error_url)?;
         let mut alternate = None;
 
@@ -1499,11 +1504,16 @@ impl Client {
         // A signed storage URL can grant temporary access to the blob. The
         // storage server can repeat that URL in its error body. Report the
         // origin and status without the full URL or the response body.
-        let requested = alternate.as_ref().map(Url::as_str).unwrap_or(&registry_url);
-        let effective = Url::parse(&response_url(&response, requested)).ok();
-        let direct = alternate.is_none() && effective == Url::parse(&registry_url).ok();
+        // Compare the request targets before URL parsing can normalize the path.
+        let direct = alternate.is_none()
+            && response
+                .extensions()
+                .get::<transport::EffectiveUrl>()
+                .is_none_or(|effective| effective.0 == registry_uri);
         if !direct {
-            let origin = effective
+            let requested = alternate.as_ref().map(Url::as_str).unwrap_or(&registry_url);
+            let origin = Url::parse(&response_url(&response, requested))
+                .ok()
                 .map(|url| url.origin().ascii_serialization())
                 .unwrap_or_else(|| "<unknown>".into());
             return Err(OciDistributionError::ServerError {
@@ -2653,8 +2663,7 @@ impl<'a> RequestBuilderWrapper<'a> {
     /// response whatever its status is.
     async fn send_once(self) -> Result<transport::Response> {
         let client = self.client;
-        let request = self.build()?;
-        client.send_request(request).await
+        client.send_request(self.build()?).await
     }
 }
 
