@@ -70,33 +70,34 @@
 //! [`Client::pull_blob`] reports that error as
 //! [`OciDistributionError::IoError`].
 
-use std::convert::TryFrom;
-use std::io::{Read, Write};
+use std::{
+    convert::TryFrom,
+    io::{Read, Write},
+};
 
 use bytes::Bytes;
 use http::HeaderValue;
 use tower::Service;
 
-pub use crate::client::types::*;
 #[doc(inline)]
 pub use crate::client::ClientConfigSource;
-pub use crate::client::{
-    current_platform_resolver, linux_amd64_resolver, windows_amd64_resolver, Certificate,
-    CertificateEncoding, ClientConfig, ClientProtocol,
-};
+#[cfg(test)]
+use crate::token_cache::RegistryTokenType;
 pub use crate::{
+    client::{
+        current_platform_resolver, linux_amd64_resolver, types::*, windows_amd64_resolver,
+        Certificate, CertificateEncoding, ClientConfig, ClientProtocol,
+    },
     DEFAULT_MAX_CONCURRENT_DOWNLOAD, DEFAULT_MAX_CONCURRENT_UPLOAD, DEFAULT_MAX_LISTING_PAGES,
     DEFAULT_TOKEN_EXPIRATION_SECS,
 };
-
-use crate::errors::*;
-use crate::manifest::{OciImageIndex, OciImageManifest, OciManifest};
-use crate::secrets::RegistryAuth;
-use crate::token_cache::RegistryOperation;
-#[cfg(test)]
-use crate::token_cache::RegistryTokenType;
-use crate::transport;
-use crate::Reference;
+use crate::{
+    errors::*,
+    manifest::{OciImageIndex, OciImageManifest, OciManifest},
+    secrets::RegistryAuth,
+    token_cache::RegistryOperation,
+    transport, Reference,
+};
 
 mod background_runtime;
 use background_runtime::BackgroundRuntime;

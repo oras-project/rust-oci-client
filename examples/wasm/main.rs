@@ -1,10 +1,9 @@
-use oci_client::{annotations, secrets::RegistryAuth, Client, Reference};
+use std::collections::BTreeMap;
 
 use docker_credential::{CredentialRetrievalError, DockerCredential};
-use std::collections::BTreeMap;
+use oci_client::{annotations, secrets::RegistryAuth, Client, Reference};
 use tracing::{debug, warn};
-use tracing_subscriber::prelude::*;
-use tracing_subscriber::{fmt, EnvFilter};
+use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 mod cli;
 use clap::Parser;

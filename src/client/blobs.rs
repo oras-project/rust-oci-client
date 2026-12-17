@@ -1,22 +1,29 @@
 //! Blob downloads, range requests and digest verification (`/v2/<name>/blobs/<digest>`).
 
-use super::request::RequestBuilder;
-use super::Client;
-use super::{
-    manifests::MIME_TYPES_DISTRIBUTION_MANIFEST,
-    request::{content_length_header, registry_error, response_url, unfollowed_redirect_error},
-    types::AsLayerDescriptor,
-};
-use crate::digest::{digest_header_value, Digester};
-use crate::{errors::*, token_cache::RegistryOperation, transport, Reference};
+use std::{pin::pin, task::Poll};
+
 use futures_util::stream::{BoxStream, Stream, StreamExt, TryStreamExt};
-use http::header::RANGE;
-use http::{Method, StatusCode};
+use http::{header::RANGE, Method, StatusCode};
 use http_body::Body as _;
 use http_body_util::BodyExt;
-use std::{pin::pin, task::Poll};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use url::Url;
+
+use super::{
+    manifests::MIME_TYPES_DISTRIBUTION_MANIFEST,
+    request::{
+        content_length_header, registry_error, response_url, unfollowed_redirect_error,
+        RequestBuilder,
+    },
+    types::AsLayerDescriptor,
+    Client,
+};
+use crate::{
+    digest::{digest_header_value, Digester},
+    errors::*,
+    token_cache::RegistryOperation,
+    transport, Reference,
+};
 
 impl RequestBuilder<'_> {
     /// Sends a blob request without exposing its URL in reqwest errors.
@@ -505,11 +512,11 @@ fn stream_from_response(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     use bytes::Bytes;
     use futures_util::TryStreamExt;
     use sha2::Digest as _;
+
+    use super::*;
 
     #[tokio::test]
     async fn test_verifying_stream() {

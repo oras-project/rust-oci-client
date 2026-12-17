@@ -4,19 +4,20 @@
 //! manifest, blob, and discovery methods separately. [`ClientConfig`] controls
 //! registry connections, platform selection, and transfer limits.
 
+use std::{collections::HashMap, sync::Arc};
+
+use http::Method;
+use tokio::sync::RwLock;
+use tower::{Service, ServiceExt};
+use tracing::warn;
+
+use self::{request::RequestBuilder, uploads::PUSH_CHUNK_MAX_SIZE};
 use crate::{
     errors::*,
     secrets::RegistryAuth,
     token_cache::TokenCache,
     transport::{self, Transport},
 };
-use http::Method;
-use request::RequestBuilder;
-use std::{collections::HashMap, sync::Arc};
-use tokio::sync::RwLock;
-use tower::{Service, ServiceExt};
-use tracing::warn;
-use uploads::PUSH_CHUNK_MAX_SIZE;
 
 mod auth;
 mod blobs;
@@ -28,16 +29,17 @@ mod request;
 pub(crate) mod types;
 mod uploads;
 
-pub use crate::{
-    DEFAULT_MAX_CONCURRENT_DOWNLOAD, DEFAULT_MAX_CONCURRENT_UPLOAD, DEFAULT_MAX_LISTING_PAGES,
-    DEFAULT_TOKEN_EXPIRATION_SECS,
-};
 pub use blobs::{BlobResponse, SizedStream};
 pub use config::{
     current_platform_resolver, linux_amd64_resolver, windows_amd64_resolver, Certificate,
     CertificateEncoding, ClientConfig, ClientProtocol,
 };
 pub use types::*;
+
+pub use crate::{
+    DEFAULT_MAX_CONCURRENT_DOWNLOAD, DEFAULT_MAX_CONCURRENT_UPLOAD, DEFAULT_MAX_LISTING_PAGES,
+    DEFAULT_TOKEN_EXPIRATION_SECS,
+};
 
 /// The OCI client connects to an OCI registry and fetches OCI images.
 ///

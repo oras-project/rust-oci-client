@@ -1,17 +1,23 @@
 //! Registry credentials, bearer challenges and token requests.
 
-use super::request::{basic_authorization, response_text, token_authorization, RequestAuth};
-use super::Client;
-use crate::{errors::*, token_cache::RegistryOperation, transport, Reference};
-use crate::{
-    secrets::RegistryAuth,
-    token_cache::{merge_scopes, scopes_for, RegistryToken, RegistryTokenType},
+use http::{
+    header::{HeaderValue, WWW_AUTHENTICATE},
+    HeaderMap, Method, StatusCode,
 };
-use http::header::{HeaderValue, WWW_AUTHENTICATE};
-use http::{HeaderMap, Method, StatusCode};
 use http_auth::{parser::ChallengeParser, ChallengeRef};
 use tracing::debug;
 use url::Url;
+
+use super::{
+    request::{basic_authorization, response_text, token_authorization, RequestAuth},
+    Client,
+};
+use crate::{
+    errors::*,
+    secrets::RegistryAuth,
+    token_cache::{merge_scopes, scopes_for, RegistryOperation, RegistryToken, RegistryTokenType},
+    transport, Reference,
+};
 
 impl Client {
     pub(crate) async fn store_auth(&self, registry: &str, auth: RegistryAuth) {

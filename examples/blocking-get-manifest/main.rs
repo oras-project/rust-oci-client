@@ -1,10 +1,8 @@
-use oci_client::{blocking::Client, secrets::RegistryAuth, Reference};
-
 use clap::Parser;
 use docker_credential::{CredentialRetrievalError, DockerCredential};
+use oci_client::{blocking::Client, secrets::RegistryAuth, Reference};
 use tracing::{debug, warn};
-use tracing_subscriber::prelude::*;
-use tracing_subscriber::{fmt, EnvFilter};
+use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 /// Pull a WebAssembly module from a OCI container registry
 #[derive(Parser, Debug)]

@@ -3,12 +3,14 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer};
 
-use crate::config::ConfigFile;
-use crate::digest::sha256_digest;
-use crate::errors::*;
-use crate::manifest::{
-    OciDescriptor, OciImageManifest, IMAGE_CONFIG_MEDIA_TYPE, IMAGE_LAYER_GZIP_MEDIA_TYPE,
-    IMAGE_LAYER_MEDIA_TYPE,
+use crate::{
+    config::ConfigFile,
+    digest::sha256_digest,
+    errors::*,
+    manifest::{
+        OciDescriptor, OciImageManifest, IMAGE_CONFIG_MEDIA_TYPE, IMAGE_LAYER_GZIP_MEDIA_TYPE,
+        IMAGE_LAYER_MEDIA_TYPE,
+    },
 };
 
 /// The data for an image or module.
@@ -249,8 +251,9 @@ impl TryFrom<Config> for ConfigFile {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use bytes::Bytes;
+
+    use super::*;
     #[test]
     fn test_hashable_image_layer() {
         use itertools::Itertools;

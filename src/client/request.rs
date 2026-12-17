@@ -1,19 +1,24 @@
 //! Build HTTP requests, apply credentials and interpret registry responses.
 
-use super::Client;
-use crate::{errors::*, token_cache::RegistryOperation, transport, Reference};
-use crate::{
-    secrets::RegistryAuth,
-    token_cache::{scopes_for, RegistryTokenType},
-};
 use base64::Engine as _;
-use http::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_LENGTH, LOCATION, USER_AGENT,
+use http::{
+    header::{
+        HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_LENGTH, LOCATION,
+        USER_AGENT,
+    },
+    Method, StatusCode,
 };
-use http::{Method, StatusCode};
 use tower::ServiceExt;
 use tracing::debug;
 use url::Url;
+
+use super::Client;
+use crate::{
+    errors::*,
+    secrets::RegistryAuth,
+    token_cache::{scopes_for, RegistryOperation, RegistryTokenType},
+    transport, Reference,
+};
 
 impl Client {
     /// Sends `request` through the transport of the client.

@@ -1,15 +1,16 @@
 //! Whole-image operations combine manifest, configuration and layer transfers.
 
-use super::{
-    types::{Config, ImageData, ImageLayer, PushResponse},
-    Client,
-};
-use crate::{errors::*, manifest::OciImageManifest, secrets::RegistryAuth, Reference};
 use futures_util::{
     future,
     stream::{self, StreamExt, TryStreamExt},
 };
 use tracing::debug;
+
+use super::{
+    types::{Config, ImageData, ImageLayer, PushResponse},
+    Client,
+};
+use crate::{errors::*, manifest::OciImageManifest, secrets::RegistryAuth, Reference};
 
 impl Client {
     /// Pull an image and return the bytes

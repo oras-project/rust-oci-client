@@ -42,6 +42,20 @@ When adding functionality:
 - Use the shared client test harness to test behavior common to the
   asynchronous and blocking clients.
 
+## Formatting
+
+We use nightly rustfmt to group imports by source and combine imports from
+one crate. You can still use stable Rust to build and test the code.
+
+Install nightly rustfmt:
+
+```sh
+rustup toolchain install nightly --profile minimal --component rustfmt
+```
+
+Run `just fmt` before you commit. To check formatting without changing
+files, run `just check-fmt`. The `just test` recipe also runs this check.
+
 ## Code of Conduct
 
 This project has adopted the [CNCF Code of

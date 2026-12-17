@@ -13,10 +13,12 @@
 //! needs no Tokio runtime on the calling thread. It polls the future
 //! once, then parks the thread until the future's waker unparks it.
 
-use std::future::Future;
-use std::sync::Arc;
-use std::task::{Context, Poll, Wake, Waker};
-use std::thread::{self, Thread};
+use std::{
+    future::Future,
+    sync::Arc,
+    task::{Context, Poll, Wake, Waker},
+    thread::{self, Thread},
+};
 
 /// Polls `future` on the calling thread until it completes.
 ///

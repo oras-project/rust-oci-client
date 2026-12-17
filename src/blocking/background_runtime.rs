@@ -24,12 +24,13 @@
 //! thread that drops the last clone. A Tokio runtime panics when it drops
 //! inside another runtime's async context. The thread that drops a
 //! [`BackgroundRuntime`] clone can be in exactly that context.
-use std::future::Future;
-use std::sync::{mpsc, Arc};
-use std::thread::JoinHandle;
+use std::{
+    future::Future,
+    sync::{mpsc, Arc},
+    thread::JoinHandle,
+};
 
-use tokio::runtime;
-use tokio::sync::oneshot;
+use tokio::{runtime, sync::oneshot};
 
 #[derive(Clone)]
 pub(super) struct BackgroundRuntime {
@@ -180,9 +181,8 @@ impl<T> ResultHandle<T> {
 
 #[cfg(test)]
 mod tests {
-    use crate::blocking::wait;
-
     use super::BackgroundRuntime;
+    use crate::blocking::wait;
 
     #[test]
     fn runs_futures_and_returns_their_result() {

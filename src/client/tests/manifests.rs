@@ -1,7 +1,8 @@
 //! Tests for manifests.
 
-use super::*;
 use sha2::Digest as _;
+
+use super::*;
 
 #[rstest]
 #[case::async_client(ClientKind::Async)]

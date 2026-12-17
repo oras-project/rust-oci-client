@@ -1,11 +1,14 @@
 //! Token cache for OCI registry authentication
 
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    sync::Arc,
+};
+
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use oci_spec::distribution::Reference;
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
-use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::{debug, warn};
 // On native targets, `web_time` is the same as `std::time`. On
@@ -318,11 +321,13 @@ fn now_epoch_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::result::Result;
+
     use oci_spec::distribution::Reference;
     use rstest::rstest;
     use serde::Serialize;
-    use std::result::Result;
+
+    use super::*;
 
     // An opaque token as issued by registries like GHCR — not a JWT.
     const OPAQUE_TOKEN: &str = "ghs_exampleOpaqueTokenFromGHCR1234567890";

@@ -3,7 +3,12 @@ set shell := ["powershell.exe", "-c"]
 build +FLAGS='--no-default-features --features rustls-tls':
     cargo build {{FLAGS}}
 
-test:
-    cargo fmt --all -- --check
+fmt:
+    cargo +nightly fmt --all
+
+check-fmt:
+    cargo +nightly fmt --all -- --check
+
+test: check-fmt
     cargo clippy --no-default-features --features rustls-tls,blocking
     cargo test --no-default-features --features rustls-tls,blocking

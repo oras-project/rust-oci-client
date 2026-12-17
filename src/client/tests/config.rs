@@ -1,7 +1,8 @@
 //! Tests for config.
 
-use super::*;
 use url::Url;
+
+use super::*;
 
 #[rstest]
 #[case::registry("https://webassembly.azurecr.io/v2/hello-wasm/blobs/uploads/abc", true)]

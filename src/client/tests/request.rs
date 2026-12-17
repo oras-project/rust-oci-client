@@ -1,10 +1,11 @@
 //! Tests for request.
 
+use http::header::{AUTHORIZATION, USER_AGENT};
+
 use super::*;
 use crate::{
     client::request::validate_registry_response, errors::OciErrorCode, token_cache::RegistryToken,
 };
-use http::header::{AUTHORIZATION, USER_AGENT};
 
 #[test]
 fn test_validate_registry_response_server_error_non_utf8_body() {

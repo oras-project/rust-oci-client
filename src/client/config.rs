@@ -1,14 +1,16 @@
 //! Client configuration, TLS certificates, platform selection and registry URLs.
 //! For OCI image configuration, see [`crate::config`].
 
+use std::{collections::HashMap, time::Duration};
+
+use http::HeaderValue;
+use oci_spec::image::{Arch, Os};
+use url::Url;
+
 use crate::{
     errors::*, manifest::ImageIndexEntry, transport, Reference, DEFAULT_MAX_CONCURRENT_DOWNLOAD,
     DEFAULT_MAX_CONCURRENT_UPLOAD, DEFAULT_MAX_LISTING_PAGES, DEFAULT_TOKEN_EXPIRATION_SECS,
 };
-use http::HeaderValue;
-use oci_spec::image::{Arch, Os};
-use std::{collections::HashMap, time::Duration};
-use url::Url;
 
 static DEFAULT_USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
 

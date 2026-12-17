@@ -1,5 +1,9 @@
 // Tests that the HTTP status code of an error response reaches the caller.
-use axum::{http::header::CONTENT_TYPE, http::StatusCode, routing::get, Router};
+use axum::{
+    http::{header::CONTENT_TYPE, StatusCode},
+    routing::get,
+    Router,
+};
 use oci_client::{
     client::{ClientConfig, ClientProtocol},
     errors::{OciDistributionError, OciErrorCode},

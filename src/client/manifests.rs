@@ -1,28 +1,30 @@
 //! Pull and push manifests and indexes (`/v2/<name>/manifests/<reference>`).
 //! Methods ending in `_stored_auth` use the credentials stored by the caller.
 
-use super::Client;
+use http::{
+    header::{HeaderValue, CONTENT_TYPE},
+    HeaderMap, Method, StatusCode,
+};
+use olpc_cjson::CanonicalFormatter;
+use serde::Serialize;
+use tracing::{debug, trace, warn};
+
 use super::{
     request::{response_url, validate_registry_response},
     types::{Config, ManifestPushResponse},
+    Client,
 };
 use crate::{
     digest::{digest_header_value, sha256_digest, validate_digest, Digest},
+    errors::*,
     manifest::{
         OciImageIndex, OciImageManifest, OciManifest, Versioned, IMAGE_MANIFEST_LIST_MEDIA_TYPE,
         IMAGE_MANIFEST_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MEDIA_TYPE,
     },
     secrets::RegistryAuth,
+    token_cache::RegistryOperation,
+    transport, Reference,
 };
-use crate::{errors::*, token_cache::RegistryOperation, transport, Reference};
-use http::{
-    header::{HeaderValue, CONTENT_TYPE},
-    HeaderMap,
-};
-use http::{Method, StatusCode};
-use olpc_cjson::CanonicalFormatter;
-use serde::Serialize;
-use tracing::{debug, trace, warn};
 
 /// Media types accepted when pulling a manifest from the registry
 pub(super) const MIME_TYPES_DISTRIBUTION_MANIFEST: &[&str] = &[

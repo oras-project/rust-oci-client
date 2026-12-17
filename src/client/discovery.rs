@@ -1,27 +1,28 @@
 //! Paginated listings (`/v2/<name>/tags/list`, `/v2/_catalog` and
 //! `/v2/<name>/referrers/<digest>`) and the referrers tag fallback.
 
-use super::Client;
+use http::{
+    header::{HeaderValue, LINK},
+    Method, StatusCode,
+};
+use tracing::debug;
+use url::Url;
+
 #[cfg(doc)]
 use super::ClientConfig;
 use super::{
     manifests::MIME_TYPES_DISTRIBUTION_MANIFEST,
     request::{response_url, validate_registry_response, RequestBuilder},
     types::{CatalogResponse, TagResponse},
+    Client,
 };
 use crate::{
     errors::*,
+    manifest::{OciImageIndex, OciManifest},
+    secrets::RegistryAuth,
     token_cache::{scopes_for, RegistryOperation},
     transport, Reference,
 };
-use crate::{
-    manifest::{OciImageIndex, OciManifest},
-    secrets::RegistryAuth,
-};
-use http::header::{HeaderValue, LINK};
-use http::{Method, StatusCode};
-use tracing::debug;
-use url::Url;
 
 impl Client {
     /// Sends `request` for one page of a listing.

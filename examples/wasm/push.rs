@@ -1,10 +1,11 @@
+use std::collections::BTreeMap;
+
 use oci_client::{
     client::{Config, ImageLayer},
     manifest,
     secrets::RegistryAuth,
     Client, Reference,
 };
-use std::collections::BTreeMap;
 use tracing::info;
 
 pub(crate) async fn push_wasm(

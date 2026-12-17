@@ -2,16 +2,26 @@
 
 #[cfg(feature = "blocking")]
 use std::collections::VecDeque;
-use std::convert::{Infallible, TryFrom};
-use std::result::Result;
+use std::{
+    convert::{Infallible, TryFrom},
+    result::Result,
+};
 
 use bytes::Bytes;
+use http::{
+    header::{HeaderMap, LOCATION},
+    StatusCode,
+};
 use rstest::rstest;
+#[cfg(feature = "test-registry")]
+use testcontainers::{
+    core::WaitFor, runners::AsyncRunner, ContainerRequest, CopyTargetOptions, GenericImage,
+    ImageExt,
+};
 use tokio::io::AsyncReadExt;
 use tokio_util::io::StreamReader;
 
-use super::manifests::MIME_TYPES_DISTRIBUTION_MANIFEST;
-use super::*;
+use super::{manifests::MIME_TYPES_DISTRIBUTION_MANIFEST, *};
 #[cfg(feature = "test-registry")]
 use crate::manifest::OciManifest;
 use crate::{
@@ -19,15 +29,6 @@ use crate::{
     manifest::{self, OciDescriptor, OciImageManifest, IMAGE_DOCKER_LAYER_GZIP_MEDIA_TYPE},
     token_cache::{RegistryOperation, RegistryTokenType},
     Reference,
-};
-use http::{
-    header::{HeaderMap, LOCATION},
-    StatusCode,
-};
-#[cfg(feature = "test-registry")]
-use testcontainers::{
-    core::WaitFor, runners::AsyncRunner, ContainerRequest, CopyTargetOptions, GenericImage,
-    ImageExt,
 };
 
 const HELLO_IMAGE_NO_TAG: &str = "webassembly.azurecr.io/hello-wasm";

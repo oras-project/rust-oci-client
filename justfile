@@ -4,8 +4,15 @@ build +FLAGS='':
 doc:
     RUSTDOCFLAGS="--cfg docsrs -D warnings" cargo +nightly doc --workspace --all-features --no-deps
 
-test: && test-native-tls check-rustls-tls-no-provider check-no-tls
-    cargo fmt --all -- --check
+# Format the Rust workspace.
+fmt:
+    cargo +nightly fmt --all
+
+# Check formatting without changing files.
+check-fmt:
+    cargo +nightly fmt --all -- --check
+
+test: check-fmt && test-native-tls check-rustls-tls-no-provider check-no-tls
     cargo clippy --workspace --all-targets --features blocking
     cargo test --workspace --lib --tests --features blocking
     cargo test --doc --all --features blocking

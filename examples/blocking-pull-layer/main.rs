@@ -24,19 +24,23 @@
 //! manifest, or `--all` to pull every layer. Add `--verbose` to see the
 //! HTTP exchanges.
 
-use std::fs::File;
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::{
+    fs::File,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use docker_credential::{CredentialRetrievalError, DockerCredential};
-use oci_client::blocking::{Client, ClientConfig, ClientProtocol};
-use oci_client::manifest::OciDescriptor;
-use oci_client::{secrets::RegistryAuth, Reference};
+use oci_client::{
+    blocking::{Client, ClientConfig, ClientProtocol},
+    manifest::OciDescriptor,
+    secrets::RegistryAuth,
+    Reference,
+};
 use tracing::{debug, warn};
-use tracing_subscriber::prelude::*;
-use tracing_subscriber::{fmt, EnvFilter};
+use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 /// Pulls one or more layers of an image, through the blocking client's `Read` API
 #[derive(Parser, Debug)]

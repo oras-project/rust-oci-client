@@ -1,8 +1,9 @@
 //! Errors and functions for validating digests
 
+use std::fmt::{Display, Formatter};
+
 use http::HeaderMap;
 use sha2::Digest as _;
-use std::fmt::{Display, Formatter};
 
 /// Computes the SHA256 digest of a byte vector
 pub(crate) fn sha256_digest(bytes: &[u8]) -> String {

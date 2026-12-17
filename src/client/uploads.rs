@@ -1,16 +1,18 @@
 //! Monolithic and chunked uploads and blob mounts (`/v2/<name>/blobs/uploads/`).
 
-use super::types::PushBlobStreamChunkedResponse;
-use super::Client;
-use crate::digest::Digester;
-use crate::{errors::*, token_cache::RegistryOperation, transport, Reference};
-use futures_util::{Stream, StreamExt};
-use http::header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE};
-use http::{Method, StatusCode};
-use sha2::Digest as _;
 use std::pin::pin;
+
+use futures_util::{Stream, StreamExt};
+use http::{
+    header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE},
+    Method, StatusCode,
+};
+use sha2::Digest as _;
 use tracing::{debug, warn};
 use url::Url;
+
+use super::{types::PushBlobStreamChunkedResponse, Client};
+use crate::{digest::Digester, errors::*, token_cache::RegistryOperation, transport, Reference};
 
 /// Maximum size of a single chunk when pushing a blob in chunks
 pub(super) const PUSH_CHUNK_MAX_SIZE: usize = 4096 * 1024;
