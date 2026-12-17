@@ -4,7 +4,10 @@ use http::HeaderMap;
 use sha2::Digest as _;
 use std::fmt::{Display, Formatter};
 
-use crate::sha256_digest;
+/// Computes the SHA256 digest of a byte vector
+pub(crate) fn sha256_digest(bytes: &[u8]) -> String {
+    format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes)))
+}
 
 pub const DOCKER_DIGEST_HEADER: &str = "Docker-Content-Digest";
 
@@ -231,5 +234,24 @@ mod tests {
         let unsupported_digest = "md5:d41d8cd98f00b204e9800998ecf8427e";
         validate_digest(body, Some(unsupported_digest.to_string()), None)
             .expect_err("Expected error for unsupported algorithm");
+    }
+
+    #[test]
+    fn can_generate_valid_digest() {
+        let bytes = b"hellobytes";
+        let hash = sha256_digest(bytes);
+
+        let combination = vec![b"hello".to_vec(), b"bytes".to_vec()];
+        let combination_hash =
+            sha256_digest(&combination.into_iter().flatten().collect::<Vec<u8>>());
+
+        assert_eq!(
+            hash,
+            "sha256:fdbd95aafcbc814a2600fcc54c1e1706f52d2f9bf45cf53254f25bcd7599ce99"
+        );
+        assert_eq!(
+            combination_hash,
+            "sha256:fdbd95aafcbc814a2600fcc54c1e1706f52d2f9bf45cf53254f25bcd7599ce99"
+        );
     }
 }

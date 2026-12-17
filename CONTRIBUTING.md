@@ -22,6 +22,26 @@ maintainer has an open "Rejected" vote), the PR may be merged. While it is fine
 for non-maintainers to contribute their own code reviews, those reviews do not
 satisfy the above requirement.
 
+## Code organization
+
+The asynchronous client implements the OCI Distribution operations.
+The blocking client wraps the asynchronous client. Keep registry logic
+in the asynchronous client to avoid duplicating behavior.
+
+Private modules group client operations by responsibility. Each module
+can add methods to `Client` through its own `impl Client` block. Use
+re-exports to keep public paths stable when you move types between modules.
+
+When adding functionality:
+
+- Extend the module responsible for the operation. Create a new module
+  if the operation introduces a separate responsibility.
+- Keep internal items private. If other modules need access, use the
+  narrowest visibility that allows it.
+- Test private implementation details in the module that owns them.
+- Use the shared client test harness to test behavior common to the
+  asynchronous and blocking clients.
+
 ## Code of Conduct
 
 This project has adopted the [CNCF Code of

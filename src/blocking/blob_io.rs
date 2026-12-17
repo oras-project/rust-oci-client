@@ -21,8 +21,8 @@ use futures_util::stream::BoxStream;
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
 
+use crate::client::{AsLayerDescriptor, LayerDescriptor};
 use crate::errors::*;
-use crate::types::{AsLayerDescriptor, LayerDescriptor};
 
 use super::background_runtime::BackgroundRuntime;
 use super::wait;
