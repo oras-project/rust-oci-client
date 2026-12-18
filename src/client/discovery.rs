@@ -437,6 +437,21 @@ fn is_referrers_filter_applied(applied: Option<&str>, requested: &str) -> bool {
     applied.is_some_and(|applied| applied.split(',').any(|filter| filter == requested))
 }
 
+/// The scope that the client expects the catalog to need. Registries do not agree on
+/// the scope of the catalog, so the challenge of the registry can name another one.
+const CATALOG_SCOPE: &str = "registry:catalog:*";
+
+/// Returns an empty OCI Image Index, as used when no referrers exist.
+fn empty_image_index() -> OciImageIndex {
+    OciImageIndex {
+        schema_version: 2,
+        media_type: Some(crate::manifest::OCI_IMAGE_INDEX_MEDIA_TYPE.to_string()),
+        artifact_type: None,
+        annotations: None,
+        manifests: vec![],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{is_referrers_filter_applied, ARTIFACT_TYPE_FILTER};
@@ -460,20 +475,5 @@ mod tests {
                 "applied filters: {applied:?}"
             );
         }
-    }
-}
-
-/// The scope that the client expects the catalog to need. Registries do not agree on
-/// the scope of the catalog, so the challenge of the registry can name another one.
-const CATALOG_SCOPE: &str = "registry:catalog:*";
-
-/// Returns an empty OCI Image Index, as used when no referrers exist.
-fn empty_image_index() -> OciImageIndex {
-    OciImageIndex {
-        schema_version: 2,
-        media_type: Some(crate::manifest::OCI_IMAGE_INDEX_MEDIA_TYPE.to_string()),
-        artifact_type: None,
-        annotations: None,
-        manifests: vec![],
     }
 }
