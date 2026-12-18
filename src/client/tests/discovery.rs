@@ -1,24 +1,8 @@
 //! Tests for discovery.
 
 use super::*;
-use crate::client::discovery::{is_referrers_filter_applied, ARTIFACT_TYPE_FILTER};
 #[cfg(feature = "test-registry")]
 use crate::manifest::{ImageIndexEntry, OciImageIndex};
-
-#[rstest]
-#[case::missing(None, false)]
-#[case::empty(Some(""), false)]
-#[case::single_match(Some("artifactType"), true)]
-#[case::match_in_list(Some("digest,artifactType,mediaType"), true)]
-#[case::unrelated_filter(Some("digest"), false)]
-#[case::partial_match(Some("artifactTypeSuffix"), false)]
-#[case::wrong_case(Some("artifacttype"), false)]
-fn test_is_referrers_filter_applied(#[case] applied: Option<&str>, #[case] expected: bool) {
-    assert_eq!(
-        is_referrers_filter_applied(applied, ARTIFACT_TYPE_FILTER),
-        expected
-    );
-}
 
 #[cfg(feature = "test-registry")]
 #[rstest]

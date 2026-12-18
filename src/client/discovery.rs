@@ -429,12 +429,38 @@ const OCI_FILTERS_APPLIED_HEADER: &str = "OCI-Filters-Applied";
 /// 1.1.0-rc1 of the distribution specification.
 const REFERRERS_FILTERS_APPLIED_ANNOTATION: &str = "org.opencontainers.referrers.filtersApplied";
 /// The name of the `artifactType` filter in the list of applied filters.
-pub(super) const ARTIFACT_TYPE_FILTER: &str = "artifactType";
+const ARTIFACT_TYPE_FILTER: &str = "artifactType";
 
 /// Returns whether `requested` is in `applied`, the comma-separated list of the filters
 /// that a registry applied to a referrers response.
-pub(super) fn is_referrers_filter_applied(applied: Option<&str>, requested: &str) -> bool {
+fn is_referrers_filter_applied(applied: Option<&str>, requested: &str) -> bool {
     applied.is_some_and(|applied| applied.split(',').any(|filter| filter == requested))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_referrers_filter_applied, ARTIFACT_TYPE_FILTER};
+
+    #[test]
+    fn test_is_referrers_filter_applied() {
+        let cases = [
+            (None, false),
+            (Some(""), false),
+            (Some("artifactType"), true),
+            (Some("digest,artifactType,mediaType"), true),
+            (Some("digest"), false),
+            (Some("artifactTypeSuffix"), false),
+            (Some("artifacttype"), false),
+        ];
+
+        for (applied, expected) in cases {
+            assert_eq!(
+                is_referrers_filter_applied(applied, ARTIFACT_TYPE_FILTER),
+                expected,
+                "applied filters: {applied:?}"
+            );
+        }
+    }
 }
 
 /// The scope that the client expects the catalog to need. Registries do not agree on
