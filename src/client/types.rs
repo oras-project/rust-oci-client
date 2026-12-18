@@ -3,13 +3,15 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer};
 
-use crate::config::ConfigFile;
-use crate::errors::*;
-use crate::manifest::{
-    OciDescriptor, OciImageManifest, IMAGE_CONFIG_MEDIA_TYPE, IMAGE_LAYER_GZIP_MEDIA_TYPE,
-    IMAGE_LAYER_MEDIA_TYPE,
+use crate::{
+    config::ConfigFile,
+    digest::sha256_digest,
+    errors::*,
+    manifest::{
+        OciDescriptor, OciImageManifest, IMAGE_CONFIG_MEDIA_TYPE, IMAGE_LAYER_GZIP_MEDIA_TYPE,
+        IMAGE_LAYER_MEDIA_TYPE,
+    },
 };
-use crate::sha256_digest;
 
 /// The data for an image or module.
 #[derive(Clone)]
@@ -244,5 +246,96 @@ impl TryFrom<Config> for ConfigFile {
         let config_file: ConfigFile = serde_json::from_str(&config)
             .map_err(|e| OciDistributionError::ConfigConversionError(e.to_string()))?;
         Ok(config_file)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+
+    use super::*;
+    #[test]
+    fn test_hashable_image_layer() {
+        use itertools::Itertools;
+
+        // First two should be identical; others differ
+        let image_layers = Vec::from([
+            ImageLayer {
+                data: Bytes::from_static(&[0, 1, 2, 3]),
+                media_type: "media_type".to_owned(),
+                annotations: Some(BTreeMap::from([
+                    ("0".to_owned(), "1".to_owned()),
+                    ("2".to_owned(), "3".to_owned()),
+                ])),
+            },
+            ImageLayer {
+                data: Bytes::from_static(&[0, 1, 2, 3]),
+                media_type: "media_type".to_owned(),
+                annotations: Some(BTreeMap::from([
+                    ("2".to_owned(), "3".to_owned()),
+                    ("0".to_owned(), "1".to_owned()),
+                ])),
+            },
+            ImageLayer {
+                data: Bytes::from_static(&[0, 1, 2, 3]),
+                media_type: "different_media_type".to_owned(),
+                annotations: Some(BTreeMap::from([
+                    ("0".to_owned(), "1".to_owned()),
+                    ("2".to_owned(), "3".to_owned()),
+                ])),
+            },
+            ImageLayer {
+                data: Bytes::from_static(&[0, 1, 2]),
+                media_type: "media_type".to_owned(),
+                annotations: Some(BTreeMap::from([
+                    ("0".to_owned(), "1".to_owned()),
+                    ("2".to_owned(), "3".to_owned()),
+                ])),
+            },
+            ImageLayer {
+                data: Bytes::from_static(&[0, 1, 2, 3]),
+                media_type: "media_type".to_owned(),
+                annotations: Some(BTreeMap::from([
+                    ("1".to_owned(), "0".to_owned()),
+                    ("2".to_owned(), "3".to_owned()),
+                ])),
+            },
+        ]);
+
+        assert_eq!(
+            &image_layers[0], &image_layers[1],
+            "image_layers[0] should equal image_layers[1]"
+        );
+        assert_ne!(
+            &image_layers[0], &image_layers[2],
+            "image_layers[0] should not equal image_layers[2]"
+        );
+        assert_ne!(
+            &image_layers[0], &image_layers[3],
+            "image_layers[0] should not equal image_layers[3]"
+        );
+        assert_ne!(
+            &image_layers[0], &image_layers[4],
+            "image_layers[0] should not equal image_layers[4]"
+        );
+        assert_ne!(
+            &image_layers[2], &image_layers[3],
+            "image_layers[2] should not equal image_layers[3]"
+        );
+        assert_ne!(
+            &image_layers[2], &image_layers[4],
+            "image_layers[2] should not equal image_layers[4]"
+        );
+        assert_ne!(
+            &image_layers[3], &image_layers[4],
+            "image_layers[3] should not equal image_layers[4]"
+        );
+
+        let deduped: Vec<ImageLayer> = image_layers.clone().into_iter().unique().collect();
+        assert_eq!(
+            image_layers.len() - 1,
+            deduped.len(),
+            "after deduplication, there should be one less image layer"
+        );
     }
 }

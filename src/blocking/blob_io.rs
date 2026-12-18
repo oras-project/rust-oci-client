@@ -13,19 +13,17 @@
 //! The calling thread starts to read only after the upload asks for the
 //! first chunk. See [`upload_from_reader`].
 
-use std::future::Future;
-use std::io::Read;
+use std::{future::Future, io::Read};
 
 use bytes::{Buf, Bytes};
-use futures_util::stream::BoxStream;
-use futures_util::StreamExt;
+use futures_util::{stream::BoxStream, StreamExt};
 use tokio::sync::mpsc;
 
-use crate::errors::*;
-use crate::types::{AsLayerDescriptor, LayerDescriptor};
-
-use super::background_runtime::BackgroundRuntime;
-use super::wait;
+use super::{background_runtime::BackgroundRuntime, wait};
+use crate::{
+    client::{AsLayerDescriptor, LayerDescriptor},
+    errors::*,
+};
 
 /// The number of blob chunks the channel holds between the calling
 /// thread and the background runtime during a push. Bounds the memory

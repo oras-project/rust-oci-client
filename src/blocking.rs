@@ -70,31 +70,34 @@
 //! [`Client::pull_blob`] reports that error as
 //! [`OciDistributionError::IoError`].
 
-use std::convert::TryFrom;
-use std::io::{Read, Write};
+use std::{
+    convert::TryFrom,
+    io::{Read, Write},
+};
 
 use bytes::Bytes;
 use http::HeaderValue;
 use tower::Service;
 
-pub use crate::client::{
-    current_platform_resolver, linux_amd64_resolver, windows_amd64_resolver, Certificate,
-    CertificateEncoding, ClientConfig, ClientProtocol,
-};
-pub use crate::types::*;
+#[doc(inline)]
+pub use crate::client::ClientConfigSource;
+#[cfg(test)]
+use crate::token_cache::RegistryTokenType;
 pub use crate::{
+    client::{
+        current_platform_resolver, linux_amd64_resolver, types::*, windows_amd64_resolver,
+        Certificate, CertificateEncoding, ClientConfig, ClientProtocol,
+    },
     DEFAULT_MAX_CONCURRENT_DOWNLOAD, DEFAULT_MAX_CONCURRENT_UPLOAD, DEFAULT_MAX_LISTING_PAGES,
     DEFAULT_TOKEN_EXPIRATION_SECS,
 };
-
-use crate::errors::*;
-use crate::manifest::{OciImageIndex, OciImageManifest, OciManifest};
-use crate::secrets::RegistryAuth;
-use crate::token_cache::RegistryOperation;
-#[cfg(test)]
-use crate::token_cache::RegistryTokenType;
-use crate::transport;
-use crate::Reference;
+use crate::{
+    errors::*,
+    manifest::{OciImageIndex, OciImageManifest, OciManifest},
+    secrets::RegistryAuth,
+    token_cache::RegistryOperation,
+    transport, Reference,
+};
 
 mod background_runtime;
 use background_runtime::BackgroundRuntime;
@@ -118,14 +121,6 @@ impl Default for Client {
     fn default() -> Self {
         Self::new(ClientConfig::default())
     }
-}
-
-/// A source that can provide a `ClientConfig`.
-/// If you are using this crate in your own application, you can implement this
-/// trait on your configuration type so that it can be passed to `Client::from_source`.
-pub trait ClientConfigSource {
-    /// Provides a `ClientConfig`.
-    fn client_config(&self) -> ClientConfig;
 }
 
 impl TryFrom<ClientConfig> for Client {
@@ -677,7 +672,7 @@ impl Client {
 }
 
 /// Test-only methods for functionality of the asynchronous client that is
-/// not part of its public API. The test harness in `client::test` uses
+/// not part of its public API. The test harness in `client::tests` uses
 /// these methods. It runs the same test bodies against both clients.
 #[cfg(test)]
 impl Client {
@@ -717,12 +712,12 @@ impl Client {
         self.inner.set_push_chunk_size(size);
     }
 
-    pub(crate) fn _pull_image_manifest(
+    pub(crate) fn pull_image_manifest_stored_auth(
         &self,
         image: &Reference,
     ) -> Result<(OciImageManifest, String)> {
         let (image, inner) = (image.clone(), self.inner.clone());
-        self.block_on(async move { inner._pull_image_manifest(&image).await })
+        self.block_on(async move { inner.pull_image_manifest_stored_auth(&image).await })
     }
 
     pub(crate) fn push_blob_chunked(

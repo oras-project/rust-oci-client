@@ -148,8 +148,7 @@ use http_body::{Body as HttpBody, Frame};
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt};
 use tower::util::BoxCloneSyncService;
 
-use crate::client::ClientConfig;
-use crate::errors::OciDistributionError;
+use crate::{client::ClientConfig, errors::OciDistributionError};
 
 /// The error type of transports and of transport bodies.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
@@ -381,11 +380,11 @@ pub(crate) fn configured_transport(
 /// The default transport on native targets: a reqwest client.
 #[cfg(not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none"))))]
 mod native {
-    use super::{Body, BodyKind, BoxError, EffectiveUrl, NoRedirect, Request, Transport};
-    use crate::client::ClientConfig;
-    use crate::errors::OciDistributionError;
     use http_body_util::BodyExt;
     use tower::util::BoxCloneSyncService;
+
+    use super::{Body, BodyKind, BoxError, EffectiveUrl, NoRedirect, Request, Transport};
+    use crate::{client::ClientConfig, errors::OciDistributionError};
 
     /// Builds the default transport. This function does not use a client configuration.
     pub(super) fn default_transport() -> Transport {
@@ -533,15 +532,15 @@ mod native {
 /// this way the service and its future are `Send`, as [`Transport`] requires.
 #[cfg(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none")))]
 mod browser {
-    use super::{
-        stream_body, Body, BoxError, EffectiveUrl, NoRedirect, Request, Response, Transport,
-    };
-    use crate::client::ClientConfig;
-    use crate::errors::OciDistributionError;
     use bytes::Bytes;
     use futures_util::{SinkExt, StreamExt};
     use http_body_util::BodyExt;
     use tower::util::BoxCloneSyncService;
+
+    use super::{
+        stream_body, Body, BoxError, EffectiveUrl, NoRedirect, Request, Response, Transport,
+    };
+    use crate::{client::ClientConfig, errors::OciDistributionError};
 
     /// Builds the default transport. This function does not use a client configuration.
     pub(super) fn default_transport() -> Transport {
@@ -670,9 +669,8 @@ mod tests {
     use http_body::Body as _;
     use http_body_util::BodyExt;
 
-    use crate::errors::OciDistributionError;
-
     use super::{stream_body, Body};
+    use crate::errors::OciDistributionError;
 
     #[test]
     fn empty_body_is_immediately_at_end_stream() {

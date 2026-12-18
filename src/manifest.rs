@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use oci_spec::image::{Arch, Os};
 
 use crate::{
-    sha256_digest,
-    types::{Config, ImageLayer},
+    client::{Config, ImageLayer},
+    digest::sha256_digest,
 };
 
 /// The mediatype for WASM layers.

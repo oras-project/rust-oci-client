@@ -25,19 +25,23 @@
 
 use clap::Parser;
 use hyper_rustls::HttpsConnectorBuilder;
-use hyper_util::client::legacy::Client as HyperClient;
-use hyper_util::rt::TokioExecutor;
-use oci_client::client::{ClientConfig, ClientProtocol};
-use oci_client::secrets::RegistryAuth;
-use oci_client::transport::{EffectiveUrl, NoRedirect};
-use oci_client::{transport, Client, Reference};
-use tower::util::BoxCloneSyncService;
-use tower::ServiceBuilder;
-use tower_http::follow_redirect::policy::{Action, And, Attempt, Policy, Standard};
-use tower_http::follow_redirect::{FollowRedirectLayer, RequestUri};
-use tower_http::trace::TraceLayer;
-use tracing_subscriber::prelude::*;
-use tracing_subscriber::{fmt, EnvFilter};
+use hyper_util::{client::legacy::Client as HyperClient, rt::TokioExecutor};
+use oci_client::{
+    client::{ClientConfig, ClientProtocol},
+    secrets::RegistryAuth,
+    transport,
+    transport::{EffectiveUrl, NoRedirect},
+    Client, Reference,
+};
+use tower::{util::BoxCloneSyncService, ServiceBuilder};
+use tower_http::{
+    follow_redirect::{
+        policy::{Action, And, Attempt, Policy, Standard},
+        FollowRedirectLayer, RequestUri,
+    },
+    trace::TraceLayer,
+};
+use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 /// Pull an image manifest and its configuration through a hyper HTTP transport
 #[derive(Parser, Debug)]

@@ -22,6 +22,40 @@ maintainer has an open "Rejected" vote), the PR may be merged. While it is fine
 for non-maintainers to contribute their own code reviews, those reviews do not
 satisfy the above requirement.
 
+## Code organization
+
+The asynchronous client implements the OCI Distribution operations.
+The blocking client wraps the asynchronous client. Keep registry logic
+in the asynchronous client to avoid duplicating behavior.
+
+Private modules group client operations by responsibility. Each module
+can add methods to `Client` through its own `impl Client` block. Use
+re-exports to keep public paths stable when you move types between modules.
+
+When adding functionality:
+
+- Extend the module responsible for the operation. Create a new module
+  if the operation introduces a separate responsibility.
+- Keep internal items private. If other modules need access, use the
+  narrowest visibility that allows it.
+- Test private implementation details in the module that owns them.
+- Use the shared client test harness to test behavior common to the
+  asynchronous and blocking clients.
+
+## Formatting
+
+We use nightly rustfmt to group imports by source and combine imports from
+one crate. You can still use stable Rust to build and test the code.
+
+Install nightly rustfmt:
+
+```sh
+rustup toolchain install nightly --profile minimal --component rustfmt
+```
+
+Run `just fmt` before you commit. To check formatting without changing
+files, run `just check-fmt`. The `just test` recipe also runs this check.
+
 ## Code of Conduct
 
 This project has adopted the [CNCF Code of

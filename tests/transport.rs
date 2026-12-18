@@ -1,25 +1,35 @@
-use std::convert::Infallible;
-use std::sync::{Arc, Mutex};
+use std::{
+    convert::Infallible,
+    sync::{Arc, Mutex},
+};
 
-use axum::extract::Path;
-use axum::response::{IntoResponse, Redirect};
-use axum::{routing::get, Router};
+use axum::{
+    extract::Path,
+    response::{IntoResponse, Redirect},
+    routing::get,
+    Router,
+};
 use bytes::Bytes;
 use futures_util::StreamExt;
-use http::header::{AUTHORIZATION, USER_AGENT};
-use http::{HeaderMap, HeaderValue, Method, StatusCode};
-use hyper_util::client::legacy::Client as HyperClient;
-use hyper_util::rt::TokioExecutor;
-use oci_client::client::{ClientConfig, ClientProtocol, LayerDescriptor};
-use oci_client::errors::OciDistributionError;
-use oci_client::secrets::RegistryAuth;
-use oci_client::transport::{EffectiveUrl, NoRedirect};
-use oci_client::{transport, Client, Reference, RegistryOperation};
+use http::{
+    header::{AUTHORIZATION, USER_AGENT},
+    HeaderMap, HeaderValue, Method, StatusCode,
+};
+use hyper_util::{client::legacy::Client as HyperClient, rt::TokioExecutor};
+use oci_client::{
+    client::{ClientConfig, ClientProtocol, LayerDescriptor},
+    errors::OciDistributionError,
+    secrets::RegistryAuth,
+    transport,
+    transport::{EffectiveUrl, NoRedirect},
+    Client, Reference, RegistryOperation,
+};
 use rstest::rstest;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tower::util::BoxCloneSyncService;
-use tower::{service_fn, ServiceBuilder, ServiceExt};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+use tower::{service_fn, util::BoxCloneSyncService, ServiceBuilder, ServiceExt};
 use tower_http::follow_redirect::{FollowRedirectLayer, RequestUri};
 
 const BEARER_TOKEN: &str = "test-token";
@@ -1197,8 +1207,10 @@ fn blocking_push_blob_from_read_propagates_reader_errors() {
 #[test]
 #[cfg(feature = "blocking")]
 fn blocking_push_blob_from_read_monolithic_without_size_does_not_read() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
 
     let requests = Arc::new(AtomicUsize::new(0));
     let counter = requests.clone();

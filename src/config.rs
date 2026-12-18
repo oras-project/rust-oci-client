@@ -235,11 +235,12 @@ pub struct History {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{HashMap, HashSet};
+
     use assert_json_diff::assert_json_eq;
     use oci_spec::image::Arch;
     use rstest::*;
     use serde_json::Value;
-    use std::collections::{HashMap, HashSet};
 
     use super::{Config, ConfigFile, History, Os, Rootfs, Timestamp};
 

@@ -1,11 +1,14 @@
 //! Token cache for OCI registry authentication
 
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    sync::Arc,
+};
+
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use oci_spec::distribution::Reference;
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
-use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::{debug, warn};
 // On native targets, `web_time` is the same as `std::time`. On
@@ -318,10 +321,13 @@ fn now_epoch_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::result::Result;
+
     use oci_spec::distribution::Reference;
     use rstest::rstest;
     use serde::Serialize;
+
+    use super::*;
 
     // An opaque token as issued by registries like GHCR — not a JWT.
     const OPAQUE_TOKEN: &str = "ghs_exampleOpaqueTokenFromGHCR1234567890";
@@ -505,5 +511,37 @@ mod tests {
         let scopes = scopes.iter().map(|scope| scope.to_string());
 
         assert_eq!(merge_scopes(scopes), merged);
+    }
+
+    #[rstest]
+    #[case::token(r#"{"token": "abc"}"#, "abc")]
+    #[case::access_token(r#"{"access_token": "xyz"}"#, "xyz")]
+    #[case::prefer_token_last(r#"{"access_token": "xyz", "token": "abc"}"#, "abc")]
+    #[case::prefer_token_first(r#"{"token": "abc", "access_token": "xyz"}"#, "abc")]
+    #[case::extra_fields(
+        r#"{"aaa": 300, "access_token": "xyz", "token": "abc", "zzz": 600}"#,
+        "abc"
+    )]
+    #[case::ignore_numeric_access_token(r#"{"access_token": 300, "token": "abc"}"#, "abc")]
+    #[case::ignore_numeric_token(r#"{"access_token": "xyz", "token": 300}"#, "xyz")]
+    fn test_registry_token_deserialize(
+        #[case] text: &str,
+        #[case] expected: &str,
+    ) -> Result<(), serde_json::Error> {
+        let token: RegistryToken = serde_json::from_str(text)?;
+        assert_eq!(token.token(), expected);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::numeric_token(r#"{"token": 300}"#)]
+    #[case::numeric_access_token(r#"{"access_token": 300}"#)]
+    #[case::object_token(r#"{"token": {"some": "thing"}}"#)]
+    #[case::object_access_token(r#"{"access_token": {"some": "thing"}}"#)]
+    #[case::missing_fields(r#"{"some": "thing"}"#)]
+    #[case::incomplete_json(r#"{"token": "abc""#)]
+    #[case::invalid_json(r#"_ _ _ kjbwef??98{9898 }} }}"#)]
+    fn test_registry_token_deserialize_error(#[case] text: &str) {
+        assert!(serde_json::from_str::<RegistryToken>(text).is_err());
     }
 }
