@@ -137,6 +137,11 @@ pub struct ClientConfig {
     /// This defaults to `oci-client/<version>` where `<version>` is the crate version.
     pub user_agent: &'static str,
 
+    /// Dynamically override `user_agent` without requiring a `'static` string.
+    ///
+    /// When `Some`, takes precedence over [`Self::user_agent`]. Defaults to `None`.
+    pub user_agent_override: Option<String>,
+
     /// Set the `HTTPS PROXY` used by the client.
     ///
     /// This defaults to `None`.
@@ -172,6 +177,7 @@ impl Default for ClientConfig {
             read_timeout: None,
             connect_timeout: None,
             user_agent: DEFAULT_USER_AGENT,
+            user_agent_override: None,
             https_proxy: None,
             http_proxy: None,
             no_proxy: None,
@@ -181,6 +187,13 @@ impl Default for ClientConfig {
 
 // URL construction helpers shared by the asynchronous and blocking clients.
 impl ClientConfig {
+    /// Returns the effective `User-Agent` value, preferring [`Self::user_agent_override`].
+    pub(crate) fn resolved_user_agent(&self) -> &str {
+        self.user_agent_override
+            .as_deref()
+            .unwrap_or(self.user_agent)
+    }
+
     /// Builds the registry URL with the protocol set in this configuration.
     fn registry_url(&self, registry: &str) -> Result<Url> {
         Url::parse(&format!(

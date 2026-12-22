@@ -65,6 +65,39 @@ fn requests_carry_the_configured_user_agent() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn user_agent_override_takes_precedence_and_defaults_cleanly() -> anyhow::Result<()> {
+    let default_client = Client::new_with_transport(
+        ClientConfig::default(),
+        tower::service_fn(|_: transport::Request| async {
+            Ok::<_, Infallible>(http::Response::new(transport::Body::empty()))
+        }),
+    );
+    let default_req = default_client
+        .request(Method::GET, "https://registry.example/v2/")?
+        .build()?;
+    assert_eq!(
+        default_req.headers()[USER_AGENT],
+        ClientConfig::default().user_agent
+    );
+
+    let override_client = Client::new_with_transport(
+        ClientConfig {
+            user_agent: "static-agent/1.0",
+            user_agent_override: Some("dynamic-agent/2.0".to_string()),
+            ..Default::default()
+        },
+        tower::service_fn(|_: transport::Request| async {
+            Ok::<_, Infallible>(http::Response::new(transport::Body::empty()))
+        }),
+    );
+    let override_req = override_client
+        .request(Method::GET, "https://registry.example/v2/")?
+        .build()?;
+    assert_eq!(override_req.headers()[USER_AGENT], "dynamic-agent/2.0");
+    Ok(())
+}
+
 #[tokio::test]
 async fn requests_are_sent_through_the_transport() -> anyhow::Result<()> {
     let client = Client::new_with_transport(
