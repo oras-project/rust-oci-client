@@ -202,7 +202,7 @@ impl<'a> RequestBuilder<'a> {
             .map_err(|e| OciDistributionError::UrlParseError(e.to_string()))?;
         let builder = http::Request::builder()
             .method(method)
-            .header(USER_AGENT, client.config.user_agent);
+            .header(USER_AGENT, client.config.resolved_user_agent());
         Ok(Self {
             client,
             url,

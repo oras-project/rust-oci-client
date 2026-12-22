@@ -413,7 +413,8 @@ mod native {
     fn client_builder(
         config: &ClientConfig,
     ) -> Result<reqwest::ClientBuilder, OciDistributionError> {
-        let mut client_builder = reqwest::Client::builder().user_agent(config.user_agent);
+        let mut client_builder =
+            reqwest::Client::builder().user_agent(config.resolved_user_agent());
 
         #[cfg(any(
             feature = "native-tls",
@@ -555,7 +556,7 @@ mod browser {
         config: &ClientConfig,
     ) -> Result<Transport, OciDistributionError> {
         let client = reqwest::Client::builder()
-            .user_agent(config.user_agent)
+            .user_agent(config.resolved_user_agent())
             .build()?;
         Ok(from_reqwest(client))
     }

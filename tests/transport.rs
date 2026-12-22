@@ -540,6 +540,50 @@ async fn configured_user_agent_is_sent_on_https_proxy_connect() {
 }
 
 #[tokio::test]
+#[cfg(any(
+    feature = "native-tls",
+    feature = "rustls-tls",
+    feature = "rustls-tls-no-provider"
+))]
+async fn user_agent_override_is_sent_on_https_proxy_connect_and_validated() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_address = listener.local_addr().unwrap();
+    let proxy = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_request_head(&mut stream).await
+    });
+
+    let client = Client::try_from(ClientConfig {
+        user_agent: "static-agent/1.0",
+        user_agent_override: Some("dynamic-proxy-agent/2.0".to_string()),
+        https_proxy: Some(format!("http://{proxy_address}")),
+        ..Default::default()
+    })
+    .unwrap();
+    let reference = Reference::try_from("registry.example/repo:latest").unwrap();
+
+    client
+        .list_tags(
+            &reference,
+            &RegistryAuth::Bearer(BEARER_TOKEN.to_string()),
+            None,
+            None,
+        )
+        .await
+        .expect_err("the probe proxy closes before establishing the tunnel");
+
+    let connect_request = proxy.await.unwrap().to_ascii_lowercase();
+    assert!(connect_request.starts_with("connect registry.example:443 http/1.1\r\n"));
+    assert!(connect_request.contains("\r\nuser-agent: dynamic-proxy-agent/2.0\r\n"));
+
+    let invalid = Client::try_from(ClientConfig {
+        user_agent_override: Some("bad\r\nagent".to_string()),
+        ..Default::default()
+    });
+    assert!(invalid.is_err());
+}
+
+#[tokio::test]
 async fn empty_get_and_head_bodies_do_not_emit_content_length() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server_address = listener.local_addr().unwrap();
