@@ -133,7 +133,7 @@ hyper-rustls = { version = "0.27", default-features = false, features = [
   "tls12",
 ] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
-itertools = "0.15"
+itertools = "0.16"
 rustls = "0.23"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # This should stay pinned here until testcontainers makes sure all of its deps using rustls are
