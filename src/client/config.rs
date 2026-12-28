@@ -151,6 +151,19 @@ pub struct ClientConfig {
     ///
     /// This defaults to `None`.
     pub no_proxy: Option<String>,
+
+    /// Set a custom DNS resolver for the client.
+    ///
+    /// The client passes this resolver to [`reqwest::ClientBuilder::dns_resolver`]
+    /// for both the regular and the no-redirect HTTP clients, so it also
+    /// resolves the hostname of a token service.
+    ///
+    /// This defaults to `None`, which uses the default resolver of `reqwest`.
+    ///
+    /// This field is not available on `wasm32-unknown-unknown`, where the
+    /// browser resolves hostnames.
+    #[cfg(not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none"))))]
+    pub dns_resolver: Option<std::sync::Arc<dyn reqwest::dns::Resolve>>,
 }
 
 impl Default for ClientConfig {
@@ -175,6 +188,11 @@ impl Default for ClientConfig {
             https_proxy: None,
             http_proxy: None,
             no_proxy: None,
+            #[cfg(not(all(
+                target_arch = "wasm32",
+                any(target_os = "unknown", target_os = "none")
+            )))]
+            dns_resolver: None,
         }
     }
 }
