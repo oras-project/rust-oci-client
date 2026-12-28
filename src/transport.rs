@@ -463,6 +463,10 @@ mod native {
             client_builder = client_builder.proxy(proxy);
         }
 
+        if let Some(dns_resolver) = &config.dns_resolver {
+            client_builder = client_builder.dns_resolver(dns_resolver.clone());
+        }
+
         Ok(client_builder)
     }
 
