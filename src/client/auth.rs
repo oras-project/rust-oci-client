@@ -251,7 +251,7 @@ impl Client {
         }
         let mut request = request_builder.apply_credentials(authentication)?.build()?;
         request.extensions_mut().insert(transport::NoRedirect);
-        let auth_res = self.send_request(request).await?;
+        let auth_res = self.limit_response(self.send_request(request).await?);
 
         match auth_res.status() {
             StatusCode::OK => {

@@ -112,6 +112,13 @@ pub enum OciDistributionError {
         /// The configured maximum number of pages.
         limit: usize,
     },
+    /// A registry response that the client reads into memory was larger than the
+    /// client allows.
+    #[error("Registry response exceeded the configured limit of {limit} bytes")]
+    ResponseTooLarge {
+        /// The configured maximum number of bytes.
+        limit: usize,
+    },
     /// HTTP auth failed - user not authorized
     #[error("Not authorized: url {url}")]
     UnauthorizedError {

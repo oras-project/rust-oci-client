@@ -89,7 +89,7 @@ pub use crate::{
         Certificate, CertificateEncoding, ClientConfig, ClientProtocol,
     },
     DEFAULT_MAX_CONCURRENT_DOWNLOAD, DEFAULT_MAX_CONCURRENT_UPLOAD, DEFAULT_MAX_LISTING_PAGES,
-    DEFAULT_TOKEN_EXPIRATION_SECS,
+    DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_TOKEN_EXPIRATION_SECS,
 };
 use crate::{
     errors::*,
