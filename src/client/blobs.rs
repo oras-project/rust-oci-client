@@ -27,8 +27,18 @@ use crate::{
 
 impl RequestBuilder<'_> {
     /// Sends a blob request without exposing its URL in reqwest errors.
+    ///
+    /// The body of a successful response is a blob, which the caller streams and
+    /// [`ClientConfig::max_response_bytes`] does not limit. The body of any other
+    /// response is limited.
     async fn send_blob(self) -> Result<transport::Response> {
-        self.send().await.map_err(redact_blob_error_url)
+        let client = self.client();
+        let response = self.send_unlimited().await.map_err(redact_blob_error_url)?;
+        Ok(if response.status().is_success() {
+            response
+        } else {
+            client.limit_response(response)
+        })
     }
 }
 

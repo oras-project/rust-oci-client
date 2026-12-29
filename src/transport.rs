@@ -342,9 +342,75 @@ pub(crate) async fn collect(body: Body) -> Result<Bytes, OciDistributionError> {
     Ok(body.collect().await.map_err(into_oci_error)?.to_bytes())
 }
 
+/// The error of a body that is longer than the limit given to [`limit_body`].
+#[derive(Debug)]
+struct BodyTooLarge(usize);
+
+impl fmt::Display for BodyTooLarge {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "body is longer than {} bytes", self.0)
+    }
+}
+
+impl std::error::Error for BodyTooLarge {}
+
+/// Makes reading `body` fail once it yields more than `limit` bytes. The
+/// error converts to [`OciDistributionError::ResponseTooLarge`] in
+/// [`into_oci_error`]. A `limit` of zero means no limit.
+///
+/// If the body announces a length over `limit`, for example with a
+/// `Content-Length` header, reading it fails at once without reading any of
+/// its bytes. A body that does not announce its length, or announces it
+/// wrongly, fails when it passes the limit.
+pub(crate) fn limit_body(body: Body, limit: usize) -> Body {
+    if limit == 0 {
+        return body;
+    }
+    if body.size_hint().lower() > limit as u64 {
+        return stream_body(futures_util::stream::once(async move {
+            Err::<Bytes, _>(BodyTooLarge(limit))
+        }));
+    }
+    Body::wrap(
+        http_body_util::Limited::new(body, limit).map_err(move |error| {
+            if error.is::<http_body_util::LengthLimitError>() {
+                BoxError::from(BodyTooLarge(limit))
+            } else {
+                error
+            }
+        }),
+    )
+}
+
+/// Makes `body` end after `limit` bytes, without an error if there are more. A
+/// `limit` of zero means no limit.
+pub(crate) fn truncate_body(body: Body, limit: usize) -> Body {
+    if limit == 0 {
+        return body;
+    }
+    stream_body(futures_util::stream::try_unfold(
+        (body.into_data_stream(), limit),
+        |(mut data, remaining)| async move {
+            if remaining == 0 {
+                return Ok(None);
+            }
+            let Some(mut chunk) = data.next().await.transpose()? else {
+                return Ok::<_, BoxError>(None);
+            };
+            chunk.truncate(remaining);
+            let remaining = remaining - chunk.len();
+            Ok(Some((chunk, (data, remaining))))
+        },
+    ))
+}
+
 /// Converts an error of a transport, or of a transport body, into an
 /// [`OciDistributionError`].
 pub(crate) fn into_oci_error(error: BoxError) -> OciDistributionError {
+    let error = match error.downcast::<BodyTooLarge>() {
+        Ok(error) => return OciDistributionError::ResponseTooLarge { limit: error.0 },
+        Err(error) => error,
+    };
     match error.downcast::<reqwest::Error>() {
         Ok(error) => OciDistributionError::RequestError(*error),
         Err(error) => OciDistributionError::TransportError(error),
@@ -666,10 +732,10 @@ mod browser {
 mod tests {
     use bytes::Bytes;
     use http::Method;
-    use http_body::Body as _;
+    use http_body::{Body as HttpBody, Frame};
     use http_body_util::BodyExt;
 
-    use super::{stream_body, Body};
+    use super::{collect, limit_body, stream_body, truncate_body, Body};
     use crate::errors::OciDistributionError;
 
     #[test]
@@ -742,5 +808,131 @@ mod tests {
         let request = reqwest::Request::try_from(request).unwrap();
 
         assert!(request.try_clone().is_none());
+    }
+
+    fn chunked(chunks: Vec<Vec<u8>>) -> Body {
+        stream_body(futures_util::stream::iter(
+            chunks
+                .into_iter()
+                .map(|chunk| Ok::<_, std::io::Error>(Bytes::from(chunk))),
+        ))
+    }
+
+    #[tokio::test]
+    async fn limit_body_of_zero_reads_everything() {
+        let body = limit_body(chunked(vec![vec![1; 100], vec![2; 100]]), 0);
+        assert_eq!(collect(body).await.unwrap().len(), 200);
+    }
+
+    #[tokio::test]
+    async fn limit_body_accepts_a_body_of_exactly_the_limit() {
+        let body = limit_body(chunked(vec![vec![1; 50], vec![2; 50]]), 100);
+        assert_eq!(collect(body).await.unwrap().len(), 100);
+        let body = limit_body(Body::from(vec![0u8; 100]), 100);
+        assert_eq!(collect(body).await.unwrap().len(), 100);
+    }
+
+    #[tokio::test]
+    async fn limit_body_rejects_a_streamed_body_over_the_limit() {
+        let body = limit_body(chunked(vec![vec![1; 60], vec![2; 41]]), 100);
+        assert!(matches!(
+            collect(body).await,
+            Err(OciDistributionError::ResponseTooLarge { limit: 100 })
+        ));
+    }
+
+    #[tokio::test]
+    async fn limit_body_rejects_a_buffered_body_over_the_limit() {
+        let body = limit_body(Body::from(vec![0u8; 101]), 100);
+        assert!(matches!(
+            collect(body).await,
+            Err(OciDistributionError::ResponseTooLarge { limit: 100 })
+        ));
+    }
+
+    #[tokio::test]
+    async fn limit_body_stops_reading_once_the_limit_is_passed() {
+        let read_chunks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = read_chunks.clone();
+        let body = stream_body(futures_util::stream::iter((0..1000).map(move |_| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok::<_, std::io::Error>(Bytes::from(vec![0u8; 10]))
+        })));
+        assert!(collect(limit_body(body, 100)).await.is_err());
+        assert!(read_chunks.load(std::sync::atomic::Ordering::SeqCst) <= 11);
+    }
+
+    #[tokio::test]
+    async fn limit_body_keeps_the_errors_of_the_body() {
+        let body = stream_body(futures_util::stream::iter([Err::<Bytes, _>(
+            std::io::Error::other("broken"),
+        )]));
+        assert!(matches!(
+            collect(limit_body(body, 100)).await,
+            Err(OciDistributionError::TransportError(_))
+        ));
+    }
+
+    /// A body that announces `announced` bytes and counts the times it is read.
+    struct Announcing {
+        announced: u64,
+        reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl HttpBody for Announcing {
+        type Data = Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::task::Poll::Ready(None)
+        }
+
+        fn size_hint(&self) -> http_body::SizeHint {
+            http_body::SizeHint::with_exact(self.announced)
+        }
+    }
+
+    #[tokio::test]
+    async fn limit_body_rejects_an_announced_length_over_the_limit_without_reading() {
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let body = Body::wrap(Announcing {
+            announced: 101,
+            reads: reads.clone(),
+        });
+        assert!(matches!(
+            collect(limit_body(body, 100)).await,
+            Err(OciDistributionError::ResponseTooLarge { limit: 100 })
+        ));
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn limit_body_reads_an_announced_length_within_the_limit() {
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let body = Body::wrap(Announcing {
+            announced: 100,
+            reads: reads.clone(),
+        });
+        assert!(collect(limit_body(body, 100)).await.is_ok());
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn truncate_body_cuts_a_longer_body_at_the_limit() {
+        let body = truncate_body(chunked(vec![vec![1; 60], vec![2; 60], vec![3; 60]]), 100);
+        let expected = [vec![1; 60], vec![2; 40]].concat();
+        assert_eq!(collect(body).await.unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn truncate_body_does_not_change_a_body_within_the_limit() {
+        for limit in [0, 100] {
+            let body = truncate_body(chunked(vec![vec![1; 50], vec![2; 50]]), limit);
+            assert_eq!(collect(body).await.unwrap().len(), 100);
+        }
     }
 }

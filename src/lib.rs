@@ -74,5 +74,8 @@ pub const DEFAULT_MAX_CONCURRENT_DOWNLOAD: usize = 16;
 /// Default value for `ClientConfig::max_listing_pages`.
 pub const DEFAULT_MAX_LISTING_PAGES: usize = 100;
 
+/// Default value for `ClientConfig::max_response_bytes`: 4 MiB.
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
 /// Default value for `ClientConfig::default_token_expiration_secs`
 pub const DEFAULT_TOKEN_EXPIRATION_SECS: usize = 60;

@@ -9,7 +9,8 @@ use url::Url;
 
 use crate::{
     errors::*, manifest::ImageIndexEntry, transport, Reference, DEFAULT_MAX_CONCURRENT_DOWNLOAD,
-    DEFAULT_MAX_CONCURRENT_UPLOAD, DEFAULT_MAX_LISTING_PAGES, DEFAULT_TOKEN_EXPIRATION_SECS,
+    DEFAULT_MAX_CONCURRENT_UPLOAD, DEFAULT_MAX_LISTING_PAGES, DEFAULT_MAX_RESPONSE_BYTES,
+    DEFAULT_TOKEN_EXPIRATION_SECS,
 };
 
 static DEFAULT_USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
@@ -116,6 +117,18 @@ pub struct ClientConfig {
     /// [`OciDistributionError::TooManyListingPages`] instead of a partial listing.
     pub max_listing_pages: usize,
 
+    /// Maximum number of bytes that the client reads into memory from one
+    /// registry response that is not a blob: a manifest, an image index, a
+    /// tag, catalog or referrers listing, an authentication token response or
+    /// the body of an error. Defaults to [`DEFAULT_MAX_RESPONSE_BYTES`]. Set to 0
+    /// for no limit.
+    ///
+    /// If a successful response is longer, the client stops reading it and
+    /// returns [`OciDistributionError::ResponseTooLarge`]. If the body of an error
+    /// is longer, the client cuts it short and reports the error as usual. Blob
+    /// downloads are streamed and are not subject to this limit.
+    pub max_response_bytes: usize,
+
     /// Default token expiration in seconds, to use when the token claim
     /// doesn't provide a value.
     ///
@@ -168,6 +181,7 @@ impl Default for ClientConfig {
             max_concurrent_upload: DEFAULT_MAX_CONCURRENT_UPLOAD,
             max_concurrent_download: DEFAULT_MAX_CONCURRENT_DOWNLOAD,
             max_listing_pages: DEFAULT_MAX_LISTING_PAGES,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             default_token_expiration_secs: DEFAULT_TOKEN_EXPIRATION_SECS,
             read_timeout: None,
             connect_timeout: None,

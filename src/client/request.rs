@@ -21,7 +21,22 @@ use crate::{
 };
 
 impl Client {
-    /// Sends `request` through the transport of the client.
+    /// Applies [`ClientConfig::max_response_bytes`] to the body of `response`.
+    ///
+    /// Reading a longer body fails if the response is successful. The body of
+    /// any other response is cut short instead, so that the caller can still
+    /// report, or act on, its status.
+    pub(super) fn limit_response(&self, response: transport::Response) -> transport::Response {
+        let limit = self.config.max_response_bytes;
+        if response.status().is_success() {
+            response.map(|body| transport::limit_body(body, limit))
+        } else {
+            response.map(|body| transport::truncate_body(body, limit))
+        }
+    }
+
+    /// Sends `request` through the transport of the client. The body of the
+    /// response is not limited: see [`Self::limit_response`].
     pub(super) async fn send_request(
         &self,
         request: transport::Request,
@@ -343,7 +358,18 @@ impl<'a> RequestBuilder<'a> {
     /// `401 Unauthorized`, this function answers the challenge of the registry and
     /// sends the request one more time. A request with a streamed body cannot be
     /// sent again: the function then returns the `401 Unauthorized` response.
-    pub(super) async fn send(mut self) -> Result<transport::Response> {
+    ///
+    /// The body of the response is subject to [`ClientConfig::max_response_bytes`]:
+    /// see [`Client::limit_response`].
+    pub(super) async fn send(self) -> Result<transport::Response> {
+        let client = self.client;
+        Ok(client.limit_response(self.send_unlimited().await?))
+    }
+
+    /// Like [`Self::send`], but does not limit the body of the response. Use it
+    /// for a body that the caller streams, and limit the other bodies with
+    /// [`Client::limit_response`].
+    pub(super) async fn send_unlimited(mut self) -> Result<transport::Response> {
         let Some(auth) = self.auth.take() else {
             return self.send_once().await;
         };
@@ -374,6 +400,10 @@ impl<'a> RequestBuilder<'a> {
         let mut request = request_from(&parts, body);
         request.headers_mut().insert(AUTHORIZATION, authorization);
         client.send_request(request).await
+    }
+
+    pub(super) fn client(&self) -> &'a Client {
+        self.client
     }
 
     pub(super) fn url(&self) -> &Url {
