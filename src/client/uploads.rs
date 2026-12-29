@@ -12,7 +12,12 @@ use tracing::{debug, warn};
 use url::Url;
 
 use super::{types::PushBlobStreamChunkedResponse, Client};
-use crate::{digest::Digester, errors::*, token_cache::RegistryOperation, transport, Reference};
+use crate::{
+    digest::Digester,
+    errors::*,
+    token_cache::{scopes_for_mount, RegistryOperation},
+    transport, Reference,
+};
 
 /// Maximum size of a single chunk when pushing a blob in chunks
 pub(super) const PUSH_CHUNK_MAX_SIZE: usize = 4096 * 1024;
@@ -477,7 +482,11 @@ impl Client {
         Ok((location, size))
     }
 
-    /// Mounts a blob to the provided reference, from the given source
+    /// Mounts a blob to the provided reference, from the given source.
+    ///
+    /// The token request asks for `pull` on the source repository as well as
+    /// `pull,push` on the destination repository, which registries such as
+    /// Docker Hub require for a mount.
     pub async fn mount_blob(
         &self,
         image: &Reference,
@@ -493,7 +502,7 @@ impl Client {
 
         let res = self
             .request(Method::POST, &url)?
-            .apply_auth(image, RegistryOperation::Push)
+            .apply_auth_for_scopes(image, scopes_for_mount(image, source))
             .await?
             .send()
             .await?;

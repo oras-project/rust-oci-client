@@ -135,6 +135,24 @@ pub(crate) fn merge_scopes(scopes: impl IntoIterator<Item = String>) -> Vec<Stri
         .collect()
 }
 
+/// Returns the scopes that a token needs to mount a blob from `source` into
+/// `image`.
+///
+/// A mount request needs `pull,push` on the destination repository. Registries
+/// such as Docker Hub also require `pull` on the source repository, even when
+/// the source is public. The result is merged and sorted the same way as the
+/// scopes of a challenge, so it can key the token cache.
+pub(crate) fn scopes_for_mount(image: &Reference, source: &Reference) -> Vec<String> {
+    merge_scopes(
+        scopes_for(image, RegistryOperation::Push)
+            .into_iter()
+            .chain(std::iter::once(format!(
+                "repository:{}:pull",
+                source.repository()
+            ))),
+    )
+}
+
 #[derive(Debug, Clone)]
 struct TokenCacheValue {
     token: RegistryTokenType,
@@ -486,6 +504,24 @@ mod tests {
         let reference: Reference = "registry.example/library/repo:tag".parse().unwrap();
 
         assert_eq!(scopes_for(&reference, op), vec![scope.to_string()]);
+    }
+
+    #[rstest]
+    #[case::different_repositories(
+        "registry.example/dest/repo:tag",
+        "registry.example/source/repo:tag",
+        &["repository:dest/repo:pull,push", "repository:source/repo:pull"]
+    )]
+    #[case::same_repository(
+        "registry.example/repo:tag",
+        "registry.example/repo:tag",
+        &["repository:repo:pull,push"]
+    )]
+    fn scopes_of_a_mount(#[case] image: &str, #[case] source: &str, #[case] scopes: &[&str]) {
+        let image: Reference = image.parse().unwrap();
+        let source: Reference = source.parse().unwrap();
+
+        assert_eq!(scopes_for_mount(&image, &source), scopes);
     }
 
     #[rstest]
